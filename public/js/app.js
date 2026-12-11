@@ -1,8 +1,8 @@
 /* VidZe web — shell, router and app state. */
 
-import { api } from './api.js?v=9';
-import { icon, esc, initials, toast } from './ui.js?v=9';
-import { screens } from './screens.js?v=9';
+import { api } from './api.js?v=10';
+import { icon, esc, initials, toast } from './ui.js?v=10';
+import { screens } from './screens.js?v=10';
 
 const ROUTES = [
   { re: /^\/?$/, name: 'home' },
@@ -100,18 +100,23 @@ const ctx = {
   adoptMini(player, meta) {
     if (ctx._mini && ctx._mini.player !== player) ctx.closeMini();
     ctx._mini = { player, meta, wasPlaying: !player.paused };
+    clearTimeout(player._clickTimer);
     player._miniMode = true;
     paintMiniPlayer();
+    player.resumeAfterMove(ctx._mini.wasPlaying);
   },
   takeMini(id) {
     if (!ctx._mini) return null;
     if (ctx._mini.meta.id !== id) { ctx.closeMini(); return null; }
     const m = ctx._mini; ctx._mini = null;
-    m.wasPlaying = !m.player.paused;
+    m.wasPlaying = !m.player.paused; // capture BEFORE any element move
+    clearTimeout(m.player._clickTimer);
     m.player._miniMode = false;
     const el = document.getElementById('mini');
     el.classList.remove('show', 'playing-mini');
-    el.innerHTML = '';
+    // Do NOT innerHTML='' here: that detaches the stage/video from the DOM
+    // (browser pauses it). Watch screen moves the stage out first, then
+    // clears #mini.
     return m;
   },
   closeMini() {
