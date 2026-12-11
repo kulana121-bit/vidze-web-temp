@@ -19,8 +19,8 @@
  *    progressive MP4 (itag 18, 360p) — lower quality, but it always plays.
  */
 
-import { mediaUrl } from './api.js?v=3';
-import { fmtDuration, esc } from './ui.js?v=3';
+import { mediaUrl } from './api.js?v=4';
+import { fmtDuration, esc } from './ui.js?v=4';
 
 const CHUNK = 1.6 * 1024 * 1024;
 const AHEAD_SECONDS = 36;
@@ -338,18 +338,24 @@ export class VidZePlayer {
     this._paintMute();
   }
 
-  toggleFull() {
-    if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
-    const el = this.stage.closest('.stage') || this.stage;
-    const req = el.requestFullscreen || el.webkitRequestFullscreen;
-    if (req) {
-      const r = req.call(el);
-      if (r && r.catch) r.catch(() => {
-        if (this.video.webkitEnterFullscreen) this.video.webkitEnterFullscreen();
-        else this._toast('Fullscreen is not available here.');
-      });
-    } else if (this.video.webkitEnterFullscreen) this.video.webkitEnterFullscreen();
-    else this._toast('Fullscreen is not available here.');
+  async toggleFull() {
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      try { await (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch {}
+      return;
+    }
+    // Try the video element first, then the stage wrappers; iOS Safari only
+    // exposes webkitEnterFullscreen on the video itself. Toast only if all fail.
+    const candidates = [this.video, this.stage.closest('.stage'), this.stage].filter(Boolean);
+    for (const el of candidates) {
+      const req = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (!req) continue;
+      try { await req.call(el); return; } catch { /* try next candidate */ }
+      if (document.fullscreenElement || document.webkitFullscreenElement) return;
+    }
+    if (this.video.webkitEnterFullscreen) {
+      try { this.video.webkitEnterFullscreen(); return; } catch {}
+    }
+    this._toast('Fullscreen is not available here.');
   }
 
   async toggleCaptions() {
