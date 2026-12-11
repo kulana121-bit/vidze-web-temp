@@ -25,20 +25,27 @@ async function inv(path) {
 const fmtDur = (s) => { s = Math.round(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
   return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
 const fmtViews = (n) => n ? Number(n).toLocaleString('en-IN') + ' views' : '';
+const relDate = (ts) => { if (typeof ts === 'string') ts = Date.parse(ts) / 1000; if (!ts || ts > Date.now() / 1000) return ''; const s = Date.now() / 1000 - ts; if (s < 60) return '';
+  const u = [[31536e3, 'year'], [2592e3, 'month'], [604800, 'week'], [86400, 'day'], [3600, 'hour'], [60, 'minute']];
+  for (const [sec, name] of u) if (s >= sec) { const n = Math.floor(s / sec); return n + ' ' + name + (n > 1 ? 's' : '') + ' ago'; }
+  return 'just now'; };
+const stripHtml = (h) => (h || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')
+  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim();
 const thumb = (id) => `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
 const lastThumb = (arr) => (arr || []).slice(-1)[0]?.url || '';
 function vid(v) {
   if (!v || !v.videoId) return null;
   return { type: 'video', id: v.videoId, title: v.title || '',
     channel: { id: v.authorId || '', name: v.author || '', handle: '' },
-    thumb: thumb(v.videoId), duration: fmtDur(v.lengthSeconds), durationSec: v.lengthSeconds || 0,
-    views: fmtViews(v.viewCount), published: v.publishedText || '', badges: [],
+    thumb: thumb(v.videoId), duration: v.lengthSeconds ? fmtDur(v.lengthSeconds) : '', durationSec: v.lengthSeconds || 0,
+    views: fmtViews(v.viewCount) || v.viewCountText || '', viewsNum: v.viewCount || 0,
+    published: relDate(v.published) || v.publishedText || '', publishedTs: typeof v.published === 'string' ? Date.parse(v.published) / 1000 : v.published || 0, badges: [],
     live: !!v.liveNow, description: v.description || '', count: '', subs: '', videos: '' };
 }
 const dedupe = (list) => { const s = new Set(); return list.filter((x) => x && x.id && !s.has(x.id) && s.add(x.id)); };
 async function searchVideos(q, sort = 'relevance') {
   return cached('sv:' + sort + ':' + q, 5 * 60e3, async () => {
-    const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=video&sort_by=${sort}&region=IN`);
+    const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=video&sort_by=${sort}&region=IN&hl=en`);
     return dedupe((Array.isArray(d) ? d : []).map(vid).filter(Boolean));
   });
 }
@@ -107,7 +114,10 @@ export const api = {
         badges: [], live: false, description: '', count: p.videoCount ? p.videoCount + ' videos' : '',
         subs: '', videos: '' }))) };
     }
-    const items = await searchVideos(filter === 'live' ? q + ' live' : q, sort);
+    let items = await searchVideos(filter === 'live' ? q + ' live' : q, sort);
+    if (filter === 'live') items = items.filter((v) => v.live);
+    if (filter === 'views') items = [...items].sort((a, b) => (b.viewsNum || 0) - (a.viewsNum || 0));
+    if (filter === 'newest') items = [...items].sort((a, b) => (b.publishedTs || 0) - (a.publishedTs || 0));
     return { query: q, filter, items, token: '',
       shorts: items.filter((v) => v.durationSec > 0 && v.durationSec <= 60).slice(0, 10) };
   },
@@ -130,10 +140,10 @@ export const api = {
     let related = dedupe((d.recommendedVideos || []).map(vid).filter(Boolean));
     if (!related.length) { try { related = (await searchVideos(d.title || '')).filter((v) => v.id !== id); } catch {} }
     return {
-      video: { id: d.videoId, title: d.title || '', description: d.description || '',
+      video: { id: d.videoId, title: d.title || '', description: d.description || stripHtml(d.descriptionHtml),
         lengthSeconds: d.lengthSeconds || 0, views: d.viewCount || 0, author: d.author || '',
         channelId: d.authorId || '', keywords: d.keywords || [], live: !!d.liveNow,
-        category: d.genre || '', publishDate: d.publishedText || '',
+        category: d.genre || '', publishDate: relDate(d.published) || d.publishedText || '',
         thumbnails: [thumb(d.videoId)], captions: (d.captions || []).map((c) => ({
           lang: c.languageCode || '', name: c.label || '', auto: /auto/i.test(c.label || ''),
           url: c.url ? INV + c.url : '' })),
@@ -151,7 +161,7 @@ export const api = {
     return { token: '', comments: (d.comments || []).map((c) => ({ id: c.commentId,
       author: c.author || '', authorId: c.authorId || '',
       authorThumb: lastThumb(c.authorThumbnails), text: c.content || '',
-      likes: c.likeCount ? String(c.likeCount) : '', published: c.publishedText || '' })) };
+      likes: c.likeCount ? Number(c.likeCount).toLocaleString('en-IN') : '', published: relDate(c.published) || c.publishedText || '' })) };
   },
   channel: async (id, tab = 'home') => {
     const c = await inv('/api/v1/channels/' + encodeURIComponent(id));
@@ -190,8 +200,9 @@ export const api = {
   shorts: async (q = '') => {
     const queries = q ? [q + ' #shorts'] : ['hindi shorts #shorts', 'funny shorts #shorts', 'dance shorts #shorts', 'music shorts #shorts', 'comedy shorts #shorts', 'viral shorts #shorts'];
     const lists = await Promise.all(queries.map((x) => searchVideos(x, 'relevance').catch(() => [])));
-    const items = dedupe(lists.flat()).filter((v) => v.durationSec > 0 && v.durationSec <= 60
-      && !/trailer|teaser|promo|movie|film|episode|full song|lyrical/i.test(v.title));
+    const items = dedupe(lists.flat()).filter((v) => v.durationSec > 0 && v.durationSec <= 60 && !v.live
+      && !/trailer|teaser|promo|movie|film|episode|full song|lyrical|dialogue|scene|live/i.test(v.title)
+      && (/#shorts/i.test(v.title) || v.durationSec <= 45));
     return { items: items.slice(0, 20) };
   },
   subsFeed: async () => {
