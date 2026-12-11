@@ -59,13 +59,15 @@ const shelves = async (defs) => ({ shelves: (await Promise.all(defs.map(([t, q])
 // ---- local state (server/store.js shapes) ----
 const KEY = 'vidze-web-v1';
 const DEFAULTS = { settings: { theme: 'light', quality: 'auto', region: 'IN', language: 'en',
-  autoplay: true, dataSaver: false, ambient: true, reduceMotion: false, shortsAutoplay: true },
-  history: [], subscriptions: [], playlists: [], saved: [], likes: [], notifications: [] };
+  autoplay: true, dataSaver: false, ambient: true, reduceMotion: false, shortsAutoplay: true,
+  speed: 1, loop: false, theater: false, audioOnly: false, sponsorSkip: true },
+  history: [], subscriptions: [], playlists: [], saved: [], likes: [], notifications: [], dislikes: [], bell: {}, queue: [] };
 let db;
 try { db = { ...structuredClone(DEFAULTS), ...JSON.parse(localStorage.getItem(KEY) || '{}') }; }
 catch { db = structuredClone(DEFAULTS); }
 db.settings = { ...DEFAULTS.settings, ...(db.settings || {}) };
-for (const k of ['history', 'subscriptions', 'playlists', 'saved', 'likes', 'notifications'])
+if (!db.bell || typeof db.bell !== 'object') db.bell = {};
+for (const k of ['history', 'subscriptions', 'playlists', 'saved', 'likes', 'notifications', 'dislikes', 'queue'])
   if (!Array.isArray(db[k])) db[k] = [];
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch {} };
 const toggleIn = (list, item) => {
@@ -186,11 +188,23 @@ async function buildHome() {
     continueWatching, shorts, personalized: !!(personalQueries.length || subs.length) };
 }
 
+function parseChapters(desc) {
+  const out = [];
+  for (const line of String(desc || '').split('\n')) {
+    const m = line.trim().match(/^(?:[-•*]\s*)?(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—:]?\s+(.+)$/);
+    if (!m) continue;
+    const parts = m[1].split(':').map(Number);
+    const t = parts.length === 3 ? parts[0]*3600+parts[1]*60+parts[2] : parts[0]*60+parts[1];
+    if (out.length && t <= out[out.length-1].t) continue;
+    out.push({ t, label: m[2].trim().slice(0, 80) });
+  }
+  return out.length >= 3 && out[0].t <= 10 ? out : [];
+}
 export const api = {
   health: async () => ({ ok: true, visitor: true, search: true, proxy: false, version: 1 }),
   state: async () => structuredClone({ settings: db.settings, history: db.history.slice(0, 200),
     subscriptions: db.subscriptions, playlists: db.playlists, saved: db.saved,
-    likes: db.likes, notifications: db.notifications.slice(0, 50) }),
+    likes: db.likes, dislikes: db.dislikes, bell: db.bell, queue: db.queue, notifications: db.notifications.slice(0, 50) }),
   categoryFeed,
   home: () => cached('home:' + (db.history[0]?.id || '') + ':' + db.subscriptions.map((x) => x.id).join(',') + ':' + db.likes.length, 10 * 60e3, buildHome),
   explore: () => cached('explore', 10 * 60e3, () => shelves([
@@ -257,16 +271,19 @@ export const api = {
           lang: c.languageCode || '', name: c.label || '', auto: /auto/i.test(c.label || ''),
           url: c.url ? INV + c.url : '' })),
         codecFamily: '', client: 'invidious', hls: d.hlsUrl || '',
-        progressive: pick ? [pick] : [], video: [], audio: aud ? { url: aud.url } : null },
+        progressive: byHeight.length ? byHeight : (pick ? [pick] : []), video: byHeight, activeHeight: pick ? pick.height : 0,
+        chapters: parseChapters(d.description || stripHtml(d.descriptionHtml)),
+        audio: aud ? { url: aud.url } : null },
       related, comments: { token: '1', count: '' },
       subscribed: db.subscriptions.some((s) => s.id === d.authorId),
-      liked: db.likes.some((s) => s.id === id),
+      liked: db.likes.some((s) => s.id === id), disliked: db.dislikes.some((s) => s.id === id),
+      bell: db.bell[d.authorId] || 'all',
       saved: db.saved.some((s) => s.id === id),
       position: (db.history.find((h) => h.id === id) || {}).position || 0,
     };
   },
-  comments: async (id) => {
-    const d = await inv('/api/v1/comments/' + encodeURIComponent(id));
+  comments: async (id, _token, sort = 'top') => {
+    const d = await inv('/api/v1/comments/' + encodeURIComponent(id) + '?sort_by=' + (sort === 'new' ? 'new' : 'top'));
     return { token: '', comments: (d.comments || []).map((c) => ({ id: c.commentId,
       author: c.author || '', authorId: c.authorId || '',
       authorThumb: lastThumb(c.authorThumbnails), text: c.content || '',
@@ -327,7 +344,7 @@ export const api = {
   removeHistory: async (id) => { db.history = db.history.filter((h) => h.id !== id); save(); return { ok: true }; },
   toggleSubscription: async (channel) => ({ subscribed: toggleIn(db.subscriptions, channel) }),
   toggleSaved: async (video) => ({ saved: toggleIn(db.saved, video) }),
-  toggleLike: async (item) => ({ liked: toggleIn(db.likes, typeof item === 'string' ? { id: item } : item) }),
+  toggleLike: async (item) => { const on = toggleIn(db.likes, typeof item === 'string' ? { id: item } : item); if (on) { db.dislikes = db.dislikes.filter((x) => x.id !== item.id); save(); } return { liked: on }; },
   createPlaylist: async (name) => {
     const pl = { id: 'pl' + Date.now().toString(36), name: name || 'Playlist', items: [], at: Date.now() };
     db.playlists.unshift(pl); save(); return pl;
@@ -343,6 +360,35 @@ export const api = {
     save(); return { ok: true };
   },
   deletePlaylist: async (id) => { db.playlists = db.playlists.filter((p) => p.id !== id); save(); return { ok: true }; },
+  toggleDislike: async (item) => {
+    const on = toggleIn(db.dislikes, typeof item === 'string' ? { id: item } : item);
+    if (on) db.likes = db.likes.filter((x) => x.id !== item.id);
+    save(); return { disliked: on };
+  },
+  setBell: async (channelId, level) => { db.bell[channelId] = level; save(); return { bell: level }; },
+  queueAdd: async (item) => { if (!db.queue.some((x) => x.id === item.id)) db.queue.push(item); save(); return { queue: db.queue }; },
+  queueRemove: async (id) => { db.queue = db.queue.filter((x) => x.id !== id); save(); return { queue: db.queue }; },
+  queueClear: async () => { db.queue = []; save(); return { queue: [] }; },
+  queueShift: async () => { const item = db.queue.shift() || null; save(); return { item, queue: db.queue }; },
+  // Premium data sources — both CORS-open (verified 2026-12-11: ACAO *)
+  sponsorSegments: async (id) => {
+    try {
+      const cats = encodeURIComponent(JSON.stringify(['sponsor','selfpromo','interaction','intro','outro']));
+      const r = await fetch(`https://sponsor.ajay.app/api/skipSegments?videoID=${encodeURIComponent(id)}&categories=${cats}`);
+      if (!r.ok) return [];
+      const d = await r.json();
+      return (Array.isArray(d) ? d : []).map((x) => ({ start: x.segment[0], end: x.segment[1], category: x.category }))
+        .filter((x) => x.end > x.start).sort((a, b) => a.start - b.start);
+    } catch { return []; }
+  },
+  dislikeCount: async (id) => {
+    try {
+      const r = await fetch('https://returnyoutubedislikeapi.com/votes?videoId=' + encodeURIComponent(id));
+      if (!r.ok) return null;
+      const d = await r.json();
+      return { likes: d.likes || 0, dislikes: d.dislikes || 0 };
+    } catch { return null; }
+  },
   readNotifications: async () => { db.notifications = []; save(); return { ok: true }; },
 };
 
