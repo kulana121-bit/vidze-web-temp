@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js?v=7';
-import { VidZePlayer } from './player.js?v=7';
+import { api, mediaUrl } from './api.js?v=8';
+import { VidZePlayer } from './player.js?v=8';
 import {
   icon,
   esc,
@@ -26,7 +26,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js?v=7';
+} from './ui.js?v=8';
 
 const chips = (items, active) =>
   `<div class="chips">${items
@@ -233,6 +233,15 @@ export async function search(root, params, ctx) {
   return () => {};
 }
 
+function queuePanelHtml(queue) {
+  return `<div class="queue-panel"><div class="upnext-head" style="margin:0 0 6px"><h3>Queue · ${queue.length}</h3>
+    <button class="btn btn-sm" data-queue-clear>Clear</button></div>
+    ${queue.map((q, i) => `<div class="queue-row"><span class="queue-n">${i + 1}</span>
+      <a href="#/watch/${esc(q.id)}" data-nav="/watch/${esc(q.id)}" class="queue-t">${esc(q.title)}</a>
+      <button class="icon-btn" data-queue-rm="${esc(q.id)}" aria-label="Remove from queue">${icon('close')}</button></div>`).join('')}</div>`;
+}
+const prevStack = []; // session back-stack for Prev button
+
 // =====================================================================================
 // Watch
 // =====================================================================================
@@ -255,9 +264,10 @@ export async function watch(root, params, ctx) {
   const chName = v.author || '';
   const startAt = Number(params.get('t') || 0) || data.position || 0;
 
-  root.innerHTML = `<div class="watch-layout">
-    <div>
-      <div class="stage"><div class="stage-inner" id="stage"></div></div>
+  const queue = ctx.state.queue || [];
+  root.innerHTML = `<div class="watch-layout ${settings.theater ? 'theater' : ''}">
+    <div class="watch-main">
+      <div class="stage sticky-stage"><div class="stage-inner" id="stage"></div><div class="end-screen" data-end style="display:none"></div></div>
       <div class="watch-body">
         <h1 class="watch-title">${esc(v.title)}</h1>
         <div class="watch-stats">
@@ -276,21 +286,27 @@ export async function watch(root, params, ctx) {
             <div class="sub">${data.subscribed ? 'Subscribed' : 'Channel'}</div>
           </div>
           <button class="btn ${data.subscribed ? 'on' : 'btn-primary'}" data-sub>${data.subscribed ? 'Subscribed' : 'Subscribe'}</button>
+          ${data.subscribed ? `<button class="icon-btn bell-btn" data-bell aria-label="Notification settings" title="Notifications: ${esc(data.bell || 'all')}">${icon('bell')}<span class="bell-level">${esc(data.bell || 'all')}</span></button>` : ''}
         </div>
 
         <div class="action-row">
-          <button class="btn ${data.liked ? 'on' : ''}" data-like>${icon(data.liked ? 'liked' : 'like')}<span>${data.liked ? 'Liked' : 'Like'}</span></button>
+          <button class="btn ${data.liked ? 'on' : ''}" data-like>${icon(data.liked ? 'liked' : 'like')}<span data-like-count>${data.liked ? 'Liked' : 'Like'}</span></button>
+          <button class="btn ${data.disliked ? 'on' : ''}" data-dislike aria-label="Dislike"><span class="dislike-ico">${icon('like')}</span><span data-dislike-count></span></button>
           <button class="btn ${data.saved ? 'on' : ''}" data-save>${icon(data.saved ? 'saved' : 'save')}<span>${data.saved ? 'Saved' : 'Save'}</span></button>
           <button class="btn" data-playlist>${icon('playlist')}<span>Playlist</span></button>
           <button class="btn" data-share>${icon('share')}<span>Share</span></button>
           <button class="btn" data-download>${icon('download')}<span>Download</span></button>
+          <button class="btn" data-queue-self>${icon('queue')}<span>Add to queue</span></button>
+          <button class="btn" data-theater-btn>${icon('explore')}<span>Theater</span></button>
         </div>
 
         <div class="desc-box clamped" data-desc>${esc(v.description || 'No description.')}</div>
         <button class="desc-more" data-desc-toggle>Show more</button>
+        ${(v.chapters && v.chapters.length) ? `<div class="chapters"><h3>Chapters</h3>${v.chapters.map((c) => `<button class="chapter" data-chapter="${c.t}"><span class="chapter-t">${fmtDuration(c.t)}</span><span>${esc(c.label)}</span></button>`).join('')}</div>` : ''}
 
         <div class="upnext-head" style="margin-top:22px">
           <h3>Comments${data.comments && data.comments.count ? ` <span class="pill-count">${esc(data.comments.count)}</span>` : ''}</h3>
+          <div class="comment-sort"><button class="chip active" data-csort="top">Top</button><button class="chip" data-csort="new">Newest</button></div>
         </div>
         <div id="comments"><div class="skeleton sk-line" style="width:70%"></div><div class="skeleton sk-line" style="width:52%"></div></div>
       </div>
@@ -300,33 +316,91 @@ export async function watch(root, params, ctx) {
         <h3>Up next</h3>
         <label class="switch"><input type="checkbox" data-autoplay ${settings.autoplay ? 'checked' : ''} /> Autoplay</label>
       </div>
-      <div id="related">${data.related.slice(0, 20).map((r) => rowItem(r)).join('')}</div>
+      <div id="queue-panel">${queue.length ? queuePanelHtml(queue) : ''}</div>
+      <div id="related">${data.related.slice(0, 20).map((r) => rowItem(r, { trailing: `<button class="icon-btn queue-add" data-queue-add="${esc(r.id)}" aria-label="Add to queue" title="Add to queue">${icon('queue')}</button>` })).join('')}</div>
     </aside>
   </div>`;
 
-  // ---- player ----
-  const stageEl = root.querySelector('#stage');
-  const player = new VidZePlayer(stageEl, {
+  // ---- player (reuse the floating mini-player's element when returning) ----
+  let endTimer = null;
+  const goNext = async () => {
+    const q = await api.queueShift().catch(() => ({ item: null }));
+    if (q.item) { prevStack.push(id); ctx.state.queue = q.queue; return ctx.navigate(`/watch/${q.item.id}`); }
+    const next = data.related.find((r) => r.type === 'video');
+    if (next) { prevStack.push(id); ctx.navigate(`/watch/${next.id}`); }
+    else toast('Nothing queued up next.');
+  };
+  const showEndScreen = () => {
+    const box = root.querySelector('[data-end]');
+    if (!box) return;
+    const next = (ctx.state.queue || [])[0] || data.related.find((r) => r.type === 'video');
+    const autoplay = root.querySelector('[data-autoplay]')?.checked;
+    let count = 5;
+    box.style.display = 'grid';
+    const paint = () => {
+      box.innerHTML = `<div class="end-card"><div class="tiny" style="color:#fff;opacity:.8">${autoplay && next ? `Up next in ${count}` : 'Up next'}</div>
+        ${next ? `<img src="${esc(thumbOf(next))}" alt=""><b>${esc(next.title)}</b>
+        <div style="display:flex;gap:8px;justify-content:center"><button class="btn btn-primary" data-end-play>Play now</button>
+        <button class="btn" data-end-cancel>Cancel</button></div>` : '<b>Nothing up next</b>'}</div>`;
+      box.querySelector('[data-end-play]')?.addEventListener('click', () => { clearInterval(endTimer); goNext(); });
+      box.querySelector('[data-end-cancel]')?.addEventListener('click', () => { clearInterval(endTimer); box.style.display = 'none'; });
+    };
+    paint();
+    clearInterval(endTimer);
+    if (autoplay && next) endTimer = setInterval(() => { count--; if (count <= 0) { clearInterval(endTimer); goNext(); } else paint(); }, 1000);
+  };
+  const playerOpts = {
     quality: settings.quality || 'auto',
     ambient: settings.ambient !== false,
-    isActive: () => !ctx.cancelled,
+    speed: settings.speed || 1,
+    loop: !!settings.loop,
+    sponsorSkip: settings.sponsorSkip !== false,
+    isActive: () => !ctx.cancelled && document.body.classList.contains('route-watch'),
     onTime: (t, dur) => {
       if (dur > 20 && t > 3) ctx.trackProgress({ ...v, position: t, durationSec: dur, thumb: thumbOf({ id: v.id, thumbnails: v.thumbnails }) });
     },
-    onEnded: () => {
-      if (!root.querySelector('[data-autoplay]')?.checked) return;
-      const next = data.related.find((r) => r.type === 'video');
-      if (next) ctx.navigate(`/watch/${next.id}`);
-    },
-    onNext: () => {
-      const next = data.related.find((r) => r.type === 'video');
-      if (next) ctx.navigate(`/watch/${next.id}`);
-      else toast('Nothing queued up next.');
+    onEnded: showEndScreen,
+    onNext: goNext,
+    onPrev: () => {
+      const prev = prevStack.pop();
+      if (prev) ctx.navigate(`/watch/${prev}`);
+      else { player.seek(0); toast('Start of video'); }
     },
     onSettings: () => openQualitySheet(player, data, ctx),
-  });
-
-  await player.load(v, { startAt, quality: settings.quality || 'auto' });
+    onTheater: () => toggleTheater(),
+    onMini: () => ctx.navigate('/'),
+    onSpeed: (r) => { api.setSettings({ speed: r }); ctx.state.settings.speed = r; },
+    onLoop: (on) => { api.setSettings({ loop: on }); ctx.state.settings.loop = on; },
+    onAudioOnly: (on) => { api.setSettings({ audioOnly: on }); ctx.state.settings.audioOnly = on; },
+  };
+  const mini = ctx.takeMini ? ctx.takeMini(id) : null;
+  let player;
+  if (mini) {
+    player = mini.player;
+    Object.assign(player.opts, playerOpts);
+    root.querySelector('#stage').replaceWith(player.stage);
+    player.data = v;
+    player._paintPlayState();
+  } else {
+    player = new VidZePlayer(root.querySelector('#stage'), playerOpts);
+    await player.load(v, { startAt, quality: settings.quality || 'auto' });
+    if (settings.audioOnly) player.setAudioOnly(true);
+  }
+  const toggleTheater = () => {
+    const on = root.querySelector('.watch-layout').classList.toggle('theater');
+    api.setSettings({ theater: on }); ctx.state.settings.theater = on;
+    toast(on ? 'Theater mode' : 'Default view');
+  };
+  // Premium data: SponsorBlock segments + dislike count (both CORS-open)
+  if (settings.sponsorSkip !== false) api.sponsorSegments(id).then((segs) => {
+    if (segs.length && !ctx.cancelled) { player.setSkipSegments(segs); toast(segs.length + ' sponsor segment' + (segs.length > 1 ? 's' : '') + ' will auto-skip'); }
+  }).catch(() => {});
+  api.dislikeCount(id).then((d) => {
+    if (!d || ctx.cancelled) return;
+    const lc = root.querySelector('[data-like-count]'), dc = root.querySelector('[data-dislike-count]');
+    if (lc && d.likes) lc.textContent = fmtCount(d.likes);
+    if (dc && d.dislikes) dc.textContent = fmtCount(d.dislikes);
+  }).catch(() => {});
   ctx.setResume({ id: v.id, title: v.title, thumb: thumbOf({ id: v.id, thumbnails: v.thumbnails }), channel: chName });
 
   // ---- interactions ----
@@ -338,6 +412,11 @@ export async function watch(root, params, ctx) {
     btn.textContent = res.subscribed ? 'Subscribed' : 'Subscribe';
     root.querySelector('.channel-row .sub').textContent = res.subscribed ? 'Subscribed' : 'Channel';
     toast(res.subscribed ? 'Subscribed' : 'Unsubscribed');
+    if (res.subscribed && !root.querySelector('[data-bell]')) {
+      btn.insertAdjacentHTML('afterend', `<button class="icon-btn bell-btn" data-bell aria-label="Notification settings" title="Notifications: all">${icon('bell')}<span class="bell-level">all</span></button>`);
+      wireBell();
+    }
+    if (!res.subscribed) root.querySelector('[data-bell]')?.remove();
     ctx.refreshState();
   });
 
@@ -356,6 +435,34 @@ export async function watch(root, params, ctx) {
     btn.innerHTML = `${icon(res.liked ? 'liked' : 'like')}<span>${res.liked ? 'Liked' : 'Like'}</span>`;
     ctx.refreshState();
   });
+
+  const wireBell = () => root.querySelector('[data-bell]')?.addEventListener('click', async (e) => {
+    const levels = ['all', 'personalized', 'none'];
+    const cur = e.currentTarget.querySelector('.bell-level')?.textContent || 'all';
+    const next = levels[(levels.indexOf(cur) + 1) % levels.length];
+    await api.setBell(v.channelId, next);
+    e.currentTarget.querySelector('.bell-level').textContent = next;
+    e.currentTarget.title = 'Notifications: ' + next;
+    toast('Notifications: ' + next);
+  });
+  wireBell();
+
+  root.querySelector('[data-dislike]').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const res = await api.toggleDislike({ id: v.id, title: v.title, channel: chName, thumb: thumbOf({ id: v.id, thumbnails: v.thumbnails }) });
+    btn.classList.toggle('on', res.disliked);
+    if (res.disliked) root.querySelector('[data-like]').classList.remove('on');
+    ctx.refreshState();
+  });
+  root.querySelector('[data-queue-self]').addEventListener('click', async () => {
+    const r = await api.queueAdd({ id: v.id, title: v.title, channel: chName, thumb: thumbOf({ id: v.id, thumbnails: v.thumbnails }) });
+    ctx.state.queue = r.queue; paintQueue(); toast('Added to queue');
+  });
+  root.querySelector('[data-theater-btn]').addEventListener('click', () => toggleTheater());
+  root.querySelectorAll('[data-chapter]').forEach((b) => b.addEventListener('click', () => {
+    player.seek(Number(b.dataset.chapter));
+    if (player.paused) player.toggle();
+  }));
 
   root.querySelector('[data-save]').addEventListener('click', async (e) => {
     const btn = e.currentTarget;
@@ -400,16 +507,19 @@ export async function watch(root, params, ctx) {
   });
 
   root.querySelector('[data-share]').addEventListener('click', async () => {
-    const url = `${location.origin}${location.pathname}#/watch/${v.id}`;
+    const base = `${location.origin}${location.pathname}#/watch/${v.id}`;
+    const at = Math.floor(player.currentTime);
+    const chosen = await sheet({ title: 'Share', items: [
+      { label: 'Copy link', value: 'link', icon: 'share' },
+      { label: `Copy link at ${fmtDuration(at)}`, value: 'time', icon: 'clock' },
+      ...(navigator.share ? [{ label: 'Share via…', value: 'native', icon: 'share' }] : []),
+    ] });
+    if (!chosen) return;
+    const url = chosen === 'time' ? `${base}?t=${at}` : base;
     try {
-      if (navigator.share) await navigator.share({ title: v.title, url });
-      else {
-        await navigator.clipboard.writeText(url);
-        toast('Link copied');
-      }
-    } catch {
-      toast(url);
-    }
+      if (chosen === 'native') await navigator.share({ title: v.title, url });
+      else { await navigator.clipboard.writeText(url); toast(chosen === 'time' ? 'Link copied at ' + fmtDuration(at) : 'Link copied'); }
+    } catch { toast(url); }
   });
 
   root.querySelector('[data-download]').addEventListener('click', async () => {
@@ -433,13 +543,32 @@ export async function watch(root, params, ctx) {
   });
   if ((v.description || '').length < 260) descToggle.style.display = 'none';
 
+  const paintQueue = () => {
+    const panel = root.querySelector('#queue-panel');
+    if (panel) panel.innerHTML = (ctx.state.queue || []).length ? queuePanelHtml(ctx.state.queue) : '';
+  };
+  root.querySelector('.upnext-col').addEventListener('click', async (e) => {
+    const add = e.target.closest('[data-queue-add]');
+    if (add) {
+      e.preventDefault(); e.stopPropagation();
+      const item = data.related.find((r) => r.id === add.dataset.queueAdd);
+      if (item) {
+        const r = await api.queueAdd({ id: item.id, title: item.title, channel: item.channel?.name || '', thumb: thumbOf(item) });
+        ctx.state.queue = r.queue; paintQueue(); toast('Added to queue');
+      }
+      return;
+    }
+    const rm = e.target.closest('[data-queue-rm]');
+    if (rm) { const r = await api.queueRemove(rm.dataset.queueRm); ctx.state.queue = r.queue; paintQueue(); return; }
+    if (e.target.closest('[data-queue-clear]')) { await api.queueClear(); ctx.state.queue = []; paintQueue(); toast('Queue cleared'); }
+  });
+
   // ---- comments (best effort: YouTube sometimes refuses these anonymously) ----
   const commentsEl = root.querySelector('#comments');
-  if (!data.comments || !data.comments.token) {
-    commentsEl.innerHTML = `<div class="muted tiny" style="padding:8px 0">Comments are off for this video.</div>`;
-  } else {
+  const loadComments = (sort = 'top') => {
+    commentsEl.innerHTML = `<div class="skeleton sk-line" style="width:70%"></div>`;
     api
-      .comments(v.id, data.comments.token)
+      .comments(v.id, data.comments.token, sort)
       .then((res) => {
         if (ctx.cancelled) return;
         if (!res.comments || !res.comments.length) {
@@ -465,13 +594,26 @@ export async function watch(root, params, ctx) {
       .catch(() => {
         commentsEl.innerHTML = `<div class="muted tiny" style="padding:8px 0">Comments are not available right now — YouTube asks for a signed-in session.</div>`;
       });
-  }
+  };
+  if (!data.comments || !data.comments.token) {
+    commentsEl.innerHTML = `<div class="muted tiny" style="padding:8px 0">Comments are off for this video.</div>`;
+  } else loadComments('top');
+  root.querySelectorAll('[data-csort]').forEach((b) => b.addEventListener('click', () => {
+    root.querySelectorAll('[data-csort]').forEach((x) => x.classList.toggle('active', x === b));
+    loadComments(b.dataset.csort);
+  }));
 
-  return () => player.destroy();
+  return () => {
+    clearInterval(endTimer);
+    // Navigating away (not to another video/shorts) keeps a floating mini-player.
+    if (ctx._nextRoute !== 'watch' && ctx._nextRoute !== 'shorts' && !player.video.ended && ctx.adoptMini) {
+      ctx.adoptMini(player, { id: v.id, title: v.title, channel: chName, thumb: thumbOf({ id: v.id, thumbnails: v.thumbnails }) });
+    } else player.destroy();
+  };
 }
 
 async function openQualitySheet(player, data, ctx) {
-  const ladder = (data.video.video || []).slice().sort((a, b) => b.height - a.height);
+  const ladder = (data.video.progressive || data.video.video || []).slice().sort((a, b) => b.height - a.height);
   const seen = new Set();
   const items = [{ header: 'Quality' }, { label: 'Auto', value: 'auto', icon: 'sparkle', on: player.quality === 'auto' }];
   for (const f of ladder) {
@@ -481,12 +623,20 @@ async function openQualitySheet(player, data, ctx) {
       label: `${f.height}p${f.fps > 30 ? f.fps : ''}`,
       value: String(f.height),
       right: `${Math.round((f.bitrate || 0) / 1000)} kbps`,
-      on: String(player.quality) === String(f.height),
+      on: player.quality !== 'auto' && String(player.activeHeight) === String(f.height),
     });
   }
-  if (data.video.progressive && data.video.progressive.length) {
-    items.push({ label: 'Basic stream (always plays)', value: 'basic', icon: 'offline', on: player.fallback });
-  }
+  items.push({ header: 'Playback speed' });
+  for (const r of [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2])
+    items.push({ label: r === 1 ? 'Normal' : r + '×', value: 'speed:' + r, on: (player.speed || 1) === r });
+  items.push({ header: 'Premium' });
+  items.push({ label: 'Loop video', value: 'loop', icon: 'refresh', on: !!player.loop });
+  items.push({ label: 'Audio only (save data)', value: 'audioonly', icon: 'music', on: !!player.audioOnly });
+  items.push({ label: 'Skip sponsor segments', value: 'sponsor', icon: 'sparkle', on: ctx.state.settings.sponsorSkip !== false });
+  items.push({ label: 'Ambient glow', value: 'ambient', icon: 'sun', on: ctx.state.settings.ambient !== false });
+  items.push({ header: 'Sleep timer' });
+  for (const m of [5, 15, 30, 45, 60]) items.push({ label: m + ' minutes', value: 'sleep:' + m, icon: 'clock' });
+  items.push({ label: 'Sleep timer off', value: 'sleep:0', icon: 'close' });
 
   const caps = data.video.captions || [];
   if (caps.length) {
@@ -519,9 +669,23 @@ async function openQualitySheet(player, data, ctx) {
     return;
   }
 
-  if (chosen === 'basic') {
-    player._useProgressive(player.currentTime);
-    return;
+  if (chosen.startsWith('speed:')) { player.setSpeed(Number(chosen.slice(6))); return; }
+  if (chosen.startsWith('sleep:')) { player.setSleep(Number(chosen.slice(6))); return; }
+  if (chosen === 'loop') { player.setLoop(!player.loop); return; }
+  if (chosen === 'audioonly') { player.setAudioOnly(!player.audioOnly); return; }
+  if (chosen === 'sponsor') {
+    const on = ctx.state.settings.sponsorSkip === false;
+    ctx.state.settings.sponsorSkip = on; player.opts.sponsorSkip = on;
+    await api.setSettings({ sponsorSkip: on });
+    if (on) api.sponsorSegments(data.video.id).then((segs) => player.setSkipSegments(segs));
+    toast(on ? 'Sponsor skip on' : 'Sponsor skip off'); return;
+  }
+  if (chosen === 'ambient') {
+    const on = ctx.state.settings.ambient === false;
+    ctx.state.settings.ambient = on;
+    await api.setSettings({ ambient: on });
+    player.poster.style.opacity = on && !player.audioOnly ? '' : (player.audioOnly ? '1' : '0');
+    toast(on ? 'Ambient glow on' : 'Ambient glow off'); return;
   }
   player.setQuality(chosen);
   await api.setSettings({ quality: chosen });
