@@ -147,6 +147,7 @@ export function videoCard(item, opts = {}) {
         ${item.live ? '<span class="badge-live">Live</span>' : ''}
         ${dur && !item.live ? `<span class="dur">${esc(dur)}</span>` : ''}
         ${progress ? `<span class="progress"><i style="width:${Math.round(progress * 100)}%"></i></span>` : ''}
+        <button class="card-hide" data-hide="${esc(item.id)}" data-hide-title="${esc(item.title || '')}" data-hide-channel="${esc(ch.name || '')}" aria-label="Not interested" title="Not interested">${icon('close')}</button>
       </div>
       <div class="card-body">
         <div class="card-avatar">${av ? `<img loading="lazy" src="${esc(av)}" alt="" onerror="this.remove()">` : esc(initials(ch.name))}</div>
