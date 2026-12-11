@@ -2118,3 +2118,26 @@ h4 {
   margin-left: 8px;
   vertical-align: middle;
 }
+
+/* ---- audit fixes v3 ---- */
+/* chrome class lands on .stage-inner (player stage), not .stage */
+.stage-inner.show-chrome .player-chrome,
+.stage.show-chrome .player-chrome { opacity: 1; pointer-events: auto; }
+.player-chrome { pointer-events: none; }
+.stage-inner.show-chrome .player-chrome .pc-btn,
+.stage-inner.show-chrome .player-chrome .scrub { pointer-events: auto; }
+.stage:fullscreen, .stage:-webkit-full-screen { background: #000; }
+.stage:fullscreen .stage-inner { height: 100%; aspect-ratio: auto; }
+/* topbar suggestions */
+.top-sug { position: fixed; z-index: 80; display: none; }
+/* shorts: true vertical holder, no tiling anywhere */
+.shorts-shell { height: calc(100dvh - var(--topbar-h)); overflow-y: auto; scroll-snap-type: y mandatory; overscroll-behavior: contain; }
+.short { height: calc(100dvh - var(--topbar-h)); background: #0b0b0d; }
+.short-holder { position: absolute; top: 0; bottom: 0; left: 50%; transform: translateX(-50%);
+  width: min(100vw, calc((100dvh - var(--topbar-h)) * 9 / 16)); z-index: 1;
+  pointer-events: none; overflow: hidden; background: #000; background-image: none !important; }
+.short-holder video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+.short-holder img.poster { display: none !important; }
+.short > img.poster { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+  background-repeat: no-repeat; }
+.short > div { background-image: none; }
