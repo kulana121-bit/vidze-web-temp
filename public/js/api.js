@@ -74,18 +74,106 @@ const toggleIn = (list, item) => {
   list.unshift(item); save(); return true;
 };
 
+
+// ---- home feed (YouTube-style recommendations) ----
+const SPAM = /mashup|jukebox|non ?stop|back to back|status video|whatsapp status|ringtone|slowed|reverb|8d audio|bass boosted|nightcore|full album|all songs|top \d+ songs|best of|collection|new song 20\d\d|free download|earn money|giveaway|reels viral|viral hindi songs|8k video song/i;
+const OFFICIAL = /t-series|zee music|sony music|yrf|tips official|saregama|venus|panorama|eros|speed records|desi music|white hill|aditya music|lahari|think music|junglee|times music|aaj tak|ndtv|india today|news18|abp|republic|wion|star sports|hotstar|jio|voot|colors|netflix|prime video|disney|marvel|dc\b|ign|gamespot|techburner|technical guruji|carryminati|bb ki vines|ashish chanchlani|harsh beniwal|round2hell|mrbeast|veritasium|kurzgesagt|ted\b|physics wallah|unacademy|khan academy/i;
+const normTitle = (t) => (t || '').toLowerCase().replace(/[^a-z0-9\u0900-\u097f ]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 70);
+function cleanFeed(list, cat, { min = 60, max = 1200 } = {}) {
+  const seen = new Set(); const out = [];
+  for (const v of list || []) {
+    if (!v || !v.id || v.live) continue;
+    if (v.durationSec && (v.durationSec < min || v.durationSec > max)) continue;
+    if (SPAM.test(v.title)) continue;
+    const k = normTitle(v.title); if (!k || seen.has(k) || seen.has(v.id)) continue;
+    seen.add(k); seen.add(v.id);
+    out.push({ ...v, _cat: cat, _score: Math.log10((v.viewsNum || 0) + 10) + (OFFICIAL.test(v.channel?.name || '') ? 1.2 : 0) });
+  }
+  return out.sort((a, b) => b._score - a._score);
+}
+// deterministic-ish shuffle: seed changes every 30 min so refresh varies, not chaotic
+function seededShuffle(list, seedStr) {
+  let h = 2166136261; const str = seedStr + Math.floor(Date.now() / 18e5);
+  for (const c of str) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); }
+  const rnd = () => { h = Math.imul(h ^ (h >>> 15), 2246822507); h ^= h >>> 13; return ((h >>> 0) % 10000) / 10000; };
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+function interleave(buckets) { // round-robin so categories mix like YT home
+  const out = []; const idx = buckets.map(() => 0); let left = true;
+  while (left) { left = false;
+    buckets.forEach((b, i) => { if (idx[i] < b.length) { out.push(b[idx[i]++]); left = true; } });
+  }
+  return out;
+}
+const keywords = (title) => normTitle(title).split(' ')
+  .filter((w) => w.length > 3 && !/official|video|song|full|feat|with|from|this|that|2024|2025|2026/.test(w)).slice(0, 4).join(' ');
+async function shortsItems() {
+  const queries = ['hindi shorts #shorts', 'funny shorts #shorts', 'dance shorts #shorts', 'music shorts #shorts', 'comedy shorts #shorts', 'viral shorts #shorts'];
+  const lists = await Promise.all(queries.map((x) => searchVideos(x, 'relevance').catch(() => [])));
+  return dedupe(lists.flat()).filter((v) => v.durationSec > 0 && v.durationSec <= 60 && !v.live
+    && !/trailer|teaser|promo|movie|film|episode|full song|lyrical|dialogue|scene|live/i.test(v.title)
+    && (/#shorts/i.test(v.title) || v.durationSec <= 45)).slice(0, 20)
+    .map((v) => ({ ...v, type: 'short' }));
+}
+async function buildHome() {
+  const hist = db.history || [], subs = db.subscriptions || [], likes = db.likes || [];
+  const watchedIds = new Set(hist.map((h) => h.id));
+  // personal queries from recent channels + title keywords + likes
+  const pq = [];
+  for (const h of hist.slice(0, 6)) { if (h.channel) pq.push(h.channel); const k = keywords(h.title); if (k) pq.push(k); }
+  for (const l of likes.slice(0, 4)) { const k = keywords(l.title); if (k) pq.push(k); if (l.channel) pq.push(typeof l.channel === 'string' ? l.channel : l.channel.name); }
+  const personalQueries = [...new Set(pq.filter(Boolean))].slice(0, 6);
+  const cats = [
+    ['trending', 'trending india today'], ['music', 'new hindi song official video'],
+    ['comedy', 'hindi comedy video'], ['gaming', 'gaming india'],
+    ['movies', 'movie trailer hindi official'], ['news', 'india news today hindi'],
+    ['tech', 'tech review hindi'], ['sports', 'cricket highlights india'],
+    ['learning', 'lecture hindi explained'], ['podcasts', 'podcast hindi interview'],
+  ];
+  const [personalLists, subLists, catLists, shorts] = await Promise.all([
+    Promise.all(personalQueries.map((q) => searchVideos(q, 'relevance').catch(() => []))),
+    Promise.all(subs.slice(0, 6).map(async (sub) => {
+      try { const d = await inv(`/api/v1/channels/${encodeURIComponent(sub.id)}/videos`);
+        return (d.videos || []).map(vid).filter(Boolean); } catch { return []; }
+    })),
+    Promise.all(cats.map(([c, q]) => searchVideos(q, 'view_count').then((l) => cleanFeed(l, c, c === 'podcasts' || c === 'learning' ? { max: 3600 } : {})).catch(() => []))),
+    shortsItems().catch(() => []),
+  ]);
+  const personal = cleanFeed(personalLists.flat(), 'foryou').filter((v) => !watchedIds.has(v.id));
+  const subItems = cleanFeed(subLists.flat(), 'subs').filter((v) => !watchedIds.has(v.id));
+  // For you: personal + subs interleaved, view-sorted within bucket, seeded shuffle of top slice
+  const forYou = interleave([seededShuffle(personal.slice(0, 24), 'fy'), subItems.slice(0, 12)])
+    .filter((v, i, a) => a.findIndex((x) => x.id === v.id) === i);
+  const catBuckets = catLists.map((l) => seededShuffle(l.slice(0, 14), l[0]?._cat || 'c'));
+  const mixed = interleave(catBuckets);
+  // final feed: for-you first (heavier), then mixed categories, dedupe id+title
+  const feedAll = interleave([forYou, mixed, mixed.slice(10)]);
+  const seen = new Set(); const feed = [];
+  for (const v of feedAll) { const k = normTitle(v.title);
+    if (seen.has(v.id) || seen.has(k)) continue; seen.add(v.id); seen.add(k); feed.push(v); }
+  const continueWatching = hist.filter((h) => h.position > 5 && (!h.durationSec || h.position < h.durationSec * 0.95))
+    .slice(0, 12).map((h) => ({ type: 'video', id: h.id, title: h.title,
+      channel: { id: h.channelId || '', name: h.channel || '', handle: '' },
+      thumb: h.thumb || thumb(h.id), duration: h.duration || '', durationSec: h.durationSec || 0,
+      views: '', published: '', badges: [], live: false, description: '', count: '', subs: '', videos: '',
+      progress: h.durationSec ? Math.min(1, h.position / h.durationSec) : 0 }));
+  const shelvesOut = [];
+  if (continueWatching.length) shelvesOut.push({ title: 'Continue watching', items: continueWatching });
+  if (subItems.length) shelvesOut.push({ title: 'New from your subscriptions', items: subItems.slice(0, 12) });
+  if (shorts.length) shelvesOut.push({ title: 'Shorts', items: shorts, shorts: true });
+  cats.forEach(([c], i) => { if (catLists[i].length) shelvesOut.push({ title: c[0].toUpperCase() + c.slice(1), items: catLists[i].slice(0, 12) }); });
+  return { feed: feed.slice(0, 60), forYou: forYou.slice(0, 24), shelves: shelvesOut,
+    continueWatching, shorts, personalized: !!(personalQueries.length || subs.length) };
+}
+
 export const api = {
   health: async () => ({ ok: true, visitor: true, search: true, proxy: false, version: 1 }),
   state: async () => structuredClone({ settings: db.settings, history: db.history.slice(0, 200),
     subscriptions: db.subscriptions, playlists: db.playlists, saved: db.saved,
     likes: db.likes, notifications: db.notifications.slice(0, 50) }),
-  home: () => cached('home', 10 * 60e3, () => shelves([
-    ['Popular this week', 'new hindi song official video'],
-    ['Music', 'bollywood hit songs official'],
-    ['Trending in India', 'trending india today'],
-    ['Gaming', 'gaming india'],
-    ['Movies', 'movie trailer hindi'],
-  ])),
+  home: () => cached('home:' + (db.history[0]?.id || '') + ':' + db.subscriptions.map((x) => x.id).join(',') + ':' + db.likes.length, 10 * 60e3, buildHome),
   explore: () => cached('explore', 10 * 60e3, () => shelves([
     ['Music', 'music video official'], ['Gaming', 'gaming'],
     ['Movies', 'movie trailer'], ['News', 'india news today'],
@@ -199,14 +287,7 @@ export const api = {
       count: items.length + ' videos', channel: { id: d.authorId || '', name: d.author || '' } },
       items, token: '' };
   },
-  shorts: async (q = '') => {
-    const queries = q ? [q + ' #shorts'] : ['hindi shorts #shorts', 'funny shorts #shorts', 'dance shorts #shorts', 'music shorts #shorts', 'comedy shorts #shorts', 'viral shorts #shorts'];
-    const lists = await Promise.all(queries.map((x) => searchVideos(x, 'relevance').catch(() => [])));
-    const items = dedupe(lists.flat()).filter((v) => v.durationSec > 0 && v.durationSec <= 60 && !v.live
-      && !/trailer|teaser|promo|movie|film|episode|full song|lyrical|dialogue|scene|live/i.test(v.title)
-      && (/#shorts/i.test(v.title) || v.durationSec <= 45));
-    return { items: items.slice(0, 20) };
-  },
+  shorts: async (q = '') => ({ items: q ? (await searchVideos(q + ' #shorts', 'relevance').catch(() => [])).filter((v) => v.durationSec > 0 && v.durationSec <= 60).map((v) => ({ ...v, type: 'short' })) : await shortsItems() }),
   subsFeed: async () => {
     const out = [];
     for (const s of db.subscriptions.slice(0, 8)) {
