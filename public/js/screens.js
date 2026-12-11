@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js?v=6';
-import { VidZePlayer } from './player.js?v=6';
+import { api, mediaUrl } from './api.js?v=7';
+import { VidZePlayer } from './player.js?v=7';
 import {
   icon,
   esc,
@@ -26,7 +26,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js?v=6';
+} from './ui.js?v=7';
 
 const chips = (items, active) =>
   `<div class="chips">${items
@@ -66,9 +66,14 @@ export async function home(root, params, ctx) {
   const feed = data.feed || [];
   const shelves = data.shelves || [];
   let active = 'all';
-  const renderFeed = () => {
-    const items = active === 'all' ? feed
-      : feed.filter((v) => v._cat === active || (active === 'music' && v._cat === 'trending'));
+  const extra = {}; // cat -> fallback items fetched on demand
+  let feedToken = 0;
+  const localItems = () => active === 'all' ? feed
+    : dedupeFeed([...feed.filter((v) => v._cat === active || (active === 'music' && v._cat === 'trending')),
+        ...(extra[active] || [])]);
+  function dedupeFeed(list) { const seen = new Set();
+    return list.filter((v) => v && v.id && !seen.has(v.id) && seen.add(v.id)); }
+  const paint = (items, note = '') => {
     const first = items.slice(0, 12), rest = items.slice(12);
     const mid = shelves.filter((sh) => sh.title === 'Continue watching' || sh.title === 'Shorts' || sh.title === 'New from your subscriptions');
     const shelfHtml = (sh) => sh.shorts
@@ -77,15 +82,31 @@ export async function home(root, params, ctx) {
       : shelf(sh.title, sh.items);
     root.innerHTML = `<div class="page">${chips(CHIPS, active)}
       ${data.personalized && active === 'all' ? '<div class="section-head"><h2>For you</h2></div>' : ''}
+      ${note}
       ${first.length ? `<div class="grid">${first.map(videoCard).join('')}</div>` : ''}
       ${active === 'all' ? mid.map(shelfHtml).join('') : ''}
       ${rest.length ? `<div class="grid" style="margin-top:8px">${rest.map(videoCard).join('')}</div>` : ''}
-      ${!items.length ? empty('offline', 'Nothing came back', 'YouTube did not answer with a feed. Check the connection and try again.', '<button class="btn btn-primary" data-retry="/">Retry</button>') : ''}
+      ${!items.length && !note ? empty('offline', 'Nothing came back', 'YouTube did not answer with a feed. Check the connection and try again.', '<button class="btn btn-primary" data-chip-retry>Retry</button>') : ''}
     </div>`;
     root.querySelector('.chips')?.addEventListener('click', (e) => {
       const b = e.target.closest('[data-chip]'); if (!b || b.dataset.nav) return;
       active = b.dataset.chip; renderFeed();
     });
+    root.querySelector('[data-chip-retry]')?.addEventListener('click', () => {
+      delete extra[active]; renderFeed(); // retry SAME chip, not All
+    });
+  };
+  const renderFeed = async () => {
+    const token = ++feedToken;
+    let items = localItems();
+    if (active !== 'all' && items.length < 8 && !extra[active]) {
+      paint(items, `<div class="section-head"><h2>Loading ${esc(active)}…</h2></div>${items.length ? '' : skeletonCards(8)}`);
+      try { extra[active] = await api.categoryFeed(active); }
+      catch { extra[active] = []; }
+      if (ctx.cancelled || token !== feedToken) return;
+      items = localItems();
+    }
+    paint(items);
   };
   renderFeed();
 }
