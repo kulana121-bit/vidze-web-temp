@@ -19,8 +19,8 @@
  *    progressive MP4 (itag 18, 360p) — lower quality, but it always plays.
  */
 
-import { mediaUrl } from './api.js?v=7';
-import { fmtDuration, esc } from './ui.js?v=7';
+import { mediaUrl } from './api.js?v=8';
+import { fmtDuration, esc } from './ui.js?v=8';
 
 const CHUNK = 1.6 * 1024 * 1024;
 const AHEAD_SECONDS = 36;
@@ -86,16 +86,22 @@ export class VidZePlayer {
               <div class="scrub-fill"></div>
             </div>
             <div class="scrub-knob"></div>
+            <div class="scrub-tip" data-tip></div>
           </div>
           <span class="pc-time" data-dur>0:00</span>
         </div>
         <div class="pc-row">
           <button class="pc-btn big" data-play aria-label="Play">${PLAY}</button>
+          <button class="pc-btn" data-prev aria-label="Previous">${PREV}</button>
           <button class="pc-btn" data-next aria-label="Next">${NEXT}</button>
           <button class="pc-btn" data-mute aria-label="Mute">${VOL}</button>
           <div style="flex:1"></div>
+          <button class="pc-btn" data-loop aria-label="Loop" title="Loop">${LOOP}</button>
           <button class="pc-btn" data-cc aria-label="Captions">${CC}</button>
-          <button class="pc-btn" data-settings aria-label="Quality">${GEAR}</button>
+          <button class="pc-btn" data-pip aria-label="Picture in picture" title="Miniplayer (PiP)">${PIP}</button>
+          <button class="pc-btn" data-theater aria-label="Theater mode" title="Theater (t)">${THEATER}</button>
+          <button class="pc-btn" data-mini aria-label="Miniplayer" title="Miniplayer (i)">${MINI}</button>
+          <button class="pc-btn" data-settings aria-label="Settings">${GEAR}</button>
           <button class="pc-btn" data-full aria-label="Fullscreen">${FULL}</button>
         </div>
       </div>`;
@@ -124,6 +130,8 @@ export class VidZePlayer {
     this.knob = chrome.querySelector('.scrub-knob');
     this.scrub = chrome.querySelector('[data-scrub]');
     this.playBtn = chrome.querySelector('[data-play]');
+    this.tip = chrome.querySelector('[data-tip]');
+    if (!document.pictureInPictureEnabled) chrome.querySelector('[data-pip]').style.display = 'none';
   }
 
   _wire() {
@@ -163,6 +171,11 @@ export class VidZePlayer {
     this.playBtn.addEventListener('click', () => this.toggle());
     this.chrome.querySelector('[data-back]').addEventListener('click', () => history.back());
     this.chrome.querySelector('[data-next]').addEventListener('click', () => this.opts.onNext && this.opts.onNext());
+    this.chrome.querySelector('[data-prev]').addEventListener('click', () => this.opts.onPrev && this.opts.onPrev());
+    this.chrome.querySelector('[data-loop]').addEventListener('click', () => this.setLoop(!this.loop));
+    this.chrome.querySelector('[data-pip]').addEventListener('click', () => this.togglePip());
+    this.chrome.querySelector('[data-theater]').addEventListener('click', () => this.opts.onTheater && this.opts.onTheater());
+    this.chrome.querySelector('[data-mini]').addEventListener('click', () => this.opts.onMini && this.opts.onMini());
     this.chrome.querySelector('[data-mute]').addEventListener('click', () => this.toggleMute());
     this.chrome.querySelector('[data-cc]').addEventListener('click', () => this.toggleCaptions());
     this.chrome.querySelector('[data-settings]').addEventListener('click', () => this.opts.onSettings && this.opts.onSettings());
@@ -189,7 +202,20 @@ export class VidZePlayer {
       this.scrub.setPointerCapture(e.pointerId);
       preview(e.clientX);
     });
-    this.scrub.addEventListener('pointermove', (e) => dragging && preview(e.clientX));
+    this.scrub.addEventListener('pointermove', (e) => {
+      const r = this.scrub.getBoundingClientRect();
+      const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+      const dur = this.duration();
+      if (dur && this.tip) {
+        const t = frac * dur;
+        const ch = (this.data?.chapters || []).filter((c) => c.t <= t).pop();
+        this.tip.textContent = fmtTime(t) + (ch ? ' · ' + ch.label : '');
+        this.tip.style.left = frac * 100 + '%';
+        this.tip.style.opacity = '1';
+      }
+      if (dragging) preview(e.clientX);
+    });
+    this.scrub.addEventListener('pointerleave', () => { if (this.tip) this.tip.style.opacity = '0'; });
     const endScrub = (e) => {
       if (!dragging) return;
       dragging = false;
@@ -209,11 +235,13 @@ export class VidZePlayer {
       this.playBtn.setAttribute('aria-label', 'Pause');
       this.center.style.display = 'none';
       showChrome();
+      if (this.opts.onPlayState) this.opts.onPlayState(true);
     });
     v.addEventListener('pause', () => {
       this.playBtn.innerHTML = PLAY;
       this.playBtn.setAttribute('aria-label', 'Play');
       if (!v.ended) this.center.style.display = 'grid';
+      if (this.opts.onPlayState) this.opts.onPlayState(false);
       showChrome();
       clearTimeout(this._hideTimer); // stay visible while paused
     });
@@ -224,6 +252,7 @@ export class VidZePlayer {
     });
     v.addEventListener('volumechange', () => this._paintMute());
     v.addEventListener('ended', () => {
+      if (this.loop) return;
       this.center.style.display = 'grid';
       this.opts.onEnded && this.opts.onEnded();
     });
@@ -233,11 +262,21 @@ export class VidZePlayer {
       this._useProgressive(this.video.currentTime);
     });
 
+    this._docAbort = new AbortController();
+    const sig = { signal: this._docAbort.signal };
+    document.addEventListener('visibilitychange', () => {
+      // Background play (Premium): never pause companion audio on tab hide;
+      // re-assert it in case the browser suspended the muted video.
+      if (document.hidden && this._companion && !this.video.paused && this._companion.paused && !this._buffering)
+        this._companion.play().catch(() => {});
+      if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = this.video.paused ? 'paused' : 'playing'; } catch {} }
+    }, sig);
     document.addEventListener('fullscreenchange', () => {
       this.chrome.querySelector('[data-full]').innerHTML = document.fullscreenElement ? EXITFULL : FULL;
-    });
+    }, sig);
     document.addEventListener('keydown', (e) => {
-      if (!this.opts.isActive || !this.opts.isActive()) return;
+      if (this.destroyed) return;
+      if (!this._miniMode && (!this.opts.isActive || !this.opts.isActive())) return;
       if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
       if (e.key === ' ' || e.key === 'k') {
         e.preventDefault();
@@ -248,7 +287,16 @@ export class VidZePlayer {
       else if (e.key === 'ArrowDown') this.setVolume(Math.max(0, this.video.volume - 0.1));
       else if (e.key === 'm') this.toggleMute();
       else if (e.key === 'f') this.toggleFull();
-    });
+      else if (e.key === 'j') this.seek(this.currentTime - 10);
+      else if (e.key === 'l') this.seek(this.currentTime + 10);
+      else if (e.key === 't') this.opts.onTheater && this.opts.onTheater();
+      else if (e.key === 'i') this.opts.onMini && this.opts.onMini();
+      else if (e.key === 'c') this.toggleCaptions();
+      else if (e.key === '>') this.setSpeed(Math.min(2, (this.speed || 1) + 0.25));
+      else if (e.key === '<') this.setSpeed(Math.max(0.25, (this.speed || 1) - 0.25));
+      else if (e.key === 'N') this.opts.onNext && this.opts.onNext();
+      else if (e.key === 'P') this.opts.onPrev && this.opts.onPrev();
+    }, sig);
   }
 
   _toast(msg) {
@@ -269,8 +317,9 @@ export class VidZePlayer {
   }
 
   get currentTime() {
-    return this.video.currentTime || 0;
+    return (this.audioOnly && this._companion ? this._companion.currentTime : this.video.currentTime) || 0;
   }
+  get paused() { return this.audioOnly && this._companion ? this._companion.paused : this.video.paused; }
 
   async load(data, { startAt = 0, quality } = {}) {
     this.data = data;
@@ -288,6 +337,22 @@ export class VidZePlayer {
 
     this._pickFormats();
     this.setCaptionTrack(this._pickCaption(data.captions));
+    this.setSpeed(this.opts.speed || 1, true);
+    this.setLoop(!!this.opts.loop, true);
+    this._paintLoop();
+    if ('mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({ title: data.title || 'VidZe',
+          artist: data.author || '', artwork: data.thumbnails?.length ? [{ src: data.thumbnails[data.thumbnails.length-1] }] : [] });
+        const ms = navigator.mediaSession;
+        ms.setActionHandler('play', () => this.toggle());
+        ms.setActionHandler('pause', () => this.toggle());
+        ms.setActionHandler('seekbackward', () => this.seek(this.currentTime - 10));
+        ms.setActionHandler('seekforward', () => this.seek(this.currentTime + 10));
+        ms.setActionHandler('nexttrack', () => this.opts.onNext && this.opts.onNext());
+        ms.setActionHandler('previoustrack', () => this.opts.onPrev && this.opts.onPrev());
+      } catch {}
+    }
 
     if (!this.formats || !this.formats.video || !this._mseSupported()) {
       this._useProgressive(startAt);
@@ -297,6 +362,12 @@ export class VidZePlayer {
   }
 
   toggle() {
+    if (this.audioOnly && this._companion) {
+      if (this._companion.paused) this._companion.play().catch(() => {});
+      else this._companion.pause();
+      this._paintPlayState();
+      return;
+    }
     if (this.video.paused) {
       if (this._companion) { if (Math.abs(this._companion.currentTime - this.video.currentTime) > 1) this._companion.currentTime = this.video.currentTime; this._companion.play().catch(() => {}); }
       this.video.play().catch(() => {
@@ -310,6 +381,7 @@ export class VidZePlayer {
     const dur = this.duration();
     const target = Math.max(0, Math.min(dur ? dur - 0.25 : t, t));
     this._seekSuppressUntil = Date.now() + 2500; // no drift correction mid-seek
+    if (this.audioOnly && this._companion) { try { this._companion.currentTime = target; } catch {} return; }
     const wasPlaying = !this.video.paused;
     try { this.video.currentTime = target; } catch {}
     if (this._companion) {
@@ -326,10 +398,25 @@ export class VidZePlayer {
   }
 
   setQuality(q) {
-    if (q === this.quality) return;
     this.quality = q;
     if (this.fallback) {
-      if (q !== 'auto' && q !== '360') this._toast('Only the 360p stream is available for this video.');
+      // Pages edition: switch rendition src, keep time + companion audio running.
+      const ladder = (this.data.progressive || []).slice().sort((a, b) => a.height - b.height);
+      if (!ladder.length) return;
+      let pick;
+      if (q === 'auto') pick = ladder.filter((f) => f.height <= (this.data.activeHeight || 720)).pop() || ladder[0];
+      else pick = ladder.filter((f) => f.height <= Number(q)).pop() || ladder[0];
+      if (!pick || pick.height === this.activeHeight) { if (pick) this._toast(pick.height + 'p'); return; }
+      const at = this.currentTime, wasPlaying = !this.paused;
+      this.activeHeight = pick.height;
+      this._seekSuppressUntil = Date.now() + 3000;
+      this.video.src = mediaUrl(pick.url);
+      this.video.load();
+      this.video.addEventListener('loadedmetadata', () => {
+        try { this.video.currentTime = at; } catch {}
+        if (wasPlaying && !this.audioOnly) this.video.play().catch(() => {});
+      }, { once: true });
+      this._toast('Quality ' + pick.height + 'p');
       return;
     }
     const at = this.video.currentTime;
@@ -338,6 +425,83 @@ export class VidZePlayer {
     this._restartPump(at, true);
   }
 
+  setSpeed(rate, silent = false) {
+    this.speed = rate;
+    this.video.playbackRate = rate;
+    if (this._companion) this._companion.playbackRate = rate;
+    if (!silent) this._toast('Speed ' + rate + '×');
+    if (this.opts.onSpeed) this.opts.onSpeed(rate);
+  }
+  setLoop(on, silent = false) {
+    this.loop = !!on;
+    this.video.loop = this.loop;
+    if (this._companion) this._companion.loop = this.loop;
+    this._paintLoop();
+    if (!silent) this._toast(this.loop ? 'Loop on' : 'Loop off');
+    if (this.opts.onLoop) this.opts.onLoop(this.loop);
+  }
+  _paintLoop() {
+    const b = this.chrome?.querySelector('[data-loop]');
+    if (b) { b.style.color = this.loop ? 'var(--coral-red)' : ''; b.setAttribute('aria-label', this.loop ? 'Loop on' : 'Loop'); }
+  }
+  _paintPlayState() {
+    const paused = this.paused;
+    this.playBtn.innerHTML = paused ? PLAY : PAUSE;
+    this.playBtn.setAttribute('aria-label', paused ? 'Play' : 'Pause');
+    this.center.style.display = paused ? 'grid' : 'none';
+    if (this.opts.onPlayState) this.opts.onPlayState(!paused);
+  }
+  async togglePip() {
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else await this.video.requestPictureInPicture();
+    } catch { this._toast('Picture-in-picture is not available here.'); }
+  }
+  setSleep(minutes) {
+    clearTimeout(this._sleepTimer);
+    if (!minutes) { this._toast('Sleep timer off'); return; }
+    this._sleepTimer = setTimeout(() => {
+      this.video.pause(); if (this._companion) this._companion.pause();
+      this._paintPlayState(); this._toast('Sleep timer — paused');
+    }, minutes * 60e3);
+    this._toast('Sleep timer ' + minutes + ' min');
+  }
+  setSkipSegments(list) { this._skipSegments = list || []; this._skipped = new Set(); }
+  setAudioOnly(on) {
+    if (!this._companion) { if (on) this._toast('Audio-only needs the companion stream.'); return; }
+    this.audioOnly = !!on;
+    const a = this._companion;
+    if (on) {
+      const at = this.video.currentTime, wasPlaying = !this.video.paused;
+      this.video.pause();
+      this.video.removeAttribute('src'); this.video.load(); // stop picture bytes (data saver)
+      this.poster.style.display = ''; this.poster.style.opacity = '1';
+      try { a.currentTime = at; } catch {}
+      a.playbackRate = this.speed || 1;
+      if (wasPlaying) a.play().catch(() => {});
+      a.ontimeupdate = () => this._onTime();
+      a.onplay = a.onpause = () => this._paintPlayState();
+      a.onended = () => { if (!this.loop) this.opts.onEnded && this.opts.onEnded(); };
+      this._toast('Audio only — picture off, data saved');
+    } else {
+      a.ontimeupdate = a.onplay = a.onpause = a.onended = null;
+      const at = a.currentTime, wasPlaying = !a.paused;
+      const ladder = (this.data.progressive || []);
+      const pick = ladder.find((f) => f.height === this.activeHeight) || ladder[0];
+      if (pick) {
+        this._seekSuppressUntil = Date.now() + 3000;
+        this.video.src = mediaUrl(pick.url); this.video.load();
+        this.video.addEventListener('loadedmetadata', () => {
+          try { this.video.currentTime = at; } catch {}
+          if (wasPlaying) this.video.play().catch(() => {});
+        }, { once: true });
+      }
+      this.poster.style.opacity = '0';
+      this._toast('Video on');
+    }
+    this._paintPlayState();
+    if (this.opts.onAudioOnly) this.opts.onAudioOnly(this.audioOnly);
+  }
   setVolume(v) {
     const vol = Math.min(1, Math.max(0, v));
     if (this._companion) { this._companion.volume = vol; if (vol > 0) this._companion.muted = false; }
@@ -425,6 +589,8 @@ export class VidZePlayer {
 
   destroy() {
     this.destroyed = true;
+    clearTimeout(this._sleepTimer);
+    if (this._docAbort) this._docAbort.abort();
     this._abortPump();
     if (this._companion) { try { this._companion.pause(); this._companion.remove(); } catch {} this._companion = null; }
     try {
@@ -726,12 +892,14 @@ export class VidZePlayer {
     const a = document.createElement('audio');
     a.src = mediaUrl(url); a.preload = 'auto';
     a.volume = this.video.volume; a.muted = this.opts.muted != null ? this.opts.muted : this.video.muted;
+    a.loop = !!this.loop; a.playbackRate = this.speed || 1;
     document.body.appendChild(a);
     this._companion = a;
     this.video.muted = true;
     let lastFix = 0;
     const sync = () => {
       if (this.destroyed) return;
+      if (this.audioOnly) return;
       if (this.video.paused || this._buffering) { if (!a.paused) a.pause(); return; }
       if (a.paused) a.play().catch(() => {});
       if (this.video.seeking || Date.now() < (this._seekSuppressUntil || 0)) return;
@@ -740,17 +908,17 @@ export class VidZePlayer {
         if (Date.now() - lastFix < 2000) return; // max one hard correction / 2s
         lastFix = Date.now();
         try { a.currentTime = this.video.currentTime; } catch {}
-        a.playbackRate = 1;
+        a.playbackRate = this.speed || 1;
       } else if (Math.abs(drift) > 0.25) {
-        a.playbackRate = drift > 0 ? 0.95 : 1.05; // gentle nudge, no seek
-      } else if (a.playbackRate !== 1) a.playbackRate = 1;
+        a.playbackRate = (this.speed || 1) * (drift > 0 ? 0.95 : 1.05); // gentle nudge, no seek
+      } else if (a.playbackRate !== (this.speed || 1)) a.playbackRate = this.speed || 1;
     };
     const onWaiting = () => { this._buffering = true; if (!a.paused) a.pause(); };
     const onReady = () => {
       this._buffering = false;
       if (this.video.paused) return;
       if (Math.abs(a.currentTime - this.video.currentTime) > 1) { try { a.currentTime = this.video.currentTime; } catch {} }
-      a.playbackRate = 1;
+      a.playbackRate = this.speed || 1;
       a.play().catch(() => {});
     };
     a.addEventListener('loadedmetadata', () => { try { a.currentTime = startAt || this.video.currentTime; } catch {} sync(); }, { once: true });
@@ -785,9 +953,17 @@ export class VidZePlayer {
   // ---- painting ------------------------------------------------------------------
 
   _onTime() {
-    const v = this.video;
     const dur = this.duration();
-    const cur = v.currentTime || 0;
+    const cur = this.currentTime;
+    if (this._skipSegments && this.opts.sponsorSkip !== false) {
+      const seg = this._skipSegments.find((x) => cur >= x.start && cur < x.end - 0.3);
+      if (seg && !this._skipped.has(seg.start)) {
+        this._skipped.add(seg.start);
+        this.seek(seg.end);
+        this._toast('Skipped ' + seg.category + ' segment');
+        return;
+      }
+    }
     this.curEl.textContent = fmtTime(cur);
     const pct = dur ? (cur / dur) * 100 : 0;
     this.fill.style.width = pct + '%';
@@ -830,4 +1006,9 @@ const FULL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-
 const EXITFULL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 8.4h4.2a.6.6 0 0 0 .6-.6V3.6"/><path d="M19.8 8.4h-4.2a.6.6 0 0 1-.6-.6V3.6"/><path d="M19.8 15.6h-4.2a.6.6 0 0 0-.6.6v4.2"/><path d="M4.2 15.6h4.2a.6.6 0 0 1 .6.6v4.2"/></svg>';
 const CC = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3.4"/><path d="M9.6 10.4a2.4 2.4 0 1 0 0 3.2"/><path d="M16.4 10.4a2.4 2.4 0 1 0 0 3.2"/></svg>';
 const GEAR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 3.2v2.2M12 18.6v2.2M4.8 12H2.6M21.4 12h-2.2M6.9 6.9 5.3 5.3M18.7 18.7l-1.6-1.6M17.1 6.9l1.6-1.6M5.3 18.7l1.6-1.6"/></svg>';
+const PREV = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18 5.2v13.6L8 12z"/><rect x="5" y="5" width="2.6" height="14" rx="1.2"/></svg>';
+const LOOP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2.8 3.4 3.4L17 9.6"/><path d="M3.6 11.4a8.4 8.4 0 0 1 13.8-4.2l3 3"/><path d="m7 21.2-3.4-3.4L7 14.4"/><path d="M20.4 12.6a8.4 8.4 0 0 1-13.8 4.2l-3-3"/></svg>';
+const PIP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><rect x="12.4" y="12.4" width="6" height="4.2" rx="1" fill="currentColor" stroke="none"/></svg>';
+const THEATER = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.4" y="7" width="19.2" height="10" rx="2.4"/></svg>';
+const MINI = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.6" width="18" height="13" rx="3"/><path d="m15.4 21 3-3.4M18.4 21v-3.4h-3"/></svg>';
 const BACK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19.4 12H4.6"/><path d="m10.6 5.4-6.6 6.6 6.6 6.6"/></svg>';
