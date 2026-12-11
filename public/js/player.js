@@ -181,11 +181,13 @@ export class VidZePlayer {
     });
     v.addEventListener('play', () => {
       this.playBtn.innerHTML = PAUSE;
+      this.playBtn.setAttribute('aria-label', 'Pause');
       this.center.style.display = 'none';
       showChrome();
     });
     v.addEventListener('pause', () => {
       this.playBtn.innerHTML = PLAY;
+      this.playBtn.setAttribute('aria-label', 'Play');
       if (!v.ended) this.center.style.display = 'grid';
       s.classList.add('show-chrome');
     });
@@ -255,6 +257,9 @@ export class VidZePlayer {
     if (poster) {
       this.poster.src = poster;
       this.stage.style.backgroundImage = `url("${poster}")`;
+      this.stage.style.backgroundSize = 'cover';
+      this.stage.style.backgroundPosition = 'center';
+      this.stage.style.backgroundRepeat = 'no-repeat';
     }
     this.durEl.textContent = fmtTime(data.lengthSeconds || 0);
 
@@ -270,6 +275,7 @@ export class VidZePlayer {
 
   toggle() {
     if (this.video.paused) {
+      if (this._companion) { this._companion.currentTime = this.video.currentTime; this._companion.play().catch(() => {}); }
       this.video.play().catch(() => {
         this.center.style.display = 'grid';
         this._toast('Tap play to start — the browser blocked autoplay.');
