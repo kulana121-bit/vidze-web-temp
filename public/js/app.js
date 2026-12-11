@@ -1,0 +1,324 @@
+/* VidZe web — shell, router and app state. */
+
+import { api } from './api.js';
+import { icon, esc, initials, toast } from './ui.js';
+import { screens } from './screens.js';
+
+const ROUTES = [
+  { re: /^\/?$/, name: 'home' },
+  { re: /^\/explore$/, name: 'explore' },
+  { re: /^\/search$/, name: 'search' },
+  { re: /^\/watch\/([\w-]+)$/, name: 'watch', keys: ['id'] },
+  { re: /^\/shorts$/, name: 'shorts' },
+  { re: /^\/shorts\/([\w-]+)$/, name: 'shorts', keys: ['id'] },
+  { re: /^\/channel\/([\w-]+)$/, name: 'channel', keys: ['id'] },
+  { re: /^\/subs$/, name: 'subs' },
+  { re: /^\/library$/, name: 'library' },
+  { re: /^\/history$/, name: 'history' },
+  { re: /^\/playlist\/([\w-]+)$/, name: 'playlist', keys: ['id'] },
+  { re: /^\/pl\/([\w-]+)$/, name: 'playlist', keys: ['id'] },
+  { re: /^\/downloads$/, name: 'downloads' },
+  { re: /^\/liked$/, name: 'liked' },
+  { re: /^\/settings$/, name: 'settings' },
+  { re: /^\/notifications$/, name: 'notifications' },
+  { re: /^\/you$/, name: 'you' },
+];
+
+const NAV = [
+  { path: '/', label: 'Home', icon: 'home' },
+  { path: '/explore', label: 'Explore', icon: 'explore' },
+  { path: '/shorts', label: 'Shorts', icon: 'shorts' },
+  { path: '/subs', label: 'Subs', icon: 'subs' },
+  { path: '/library', label: 'Library', icon: 'library' },
+];
+
+const RAIL_NAV = [
+  { path: '/', label: 'Home', icon: 'home' },
+  { path: '/explore', label: 'Explore', icon: 'explore' },
+  { path: '/shorts', label: 'Shorts', icon: 'shorts' },
+  { path: '/subs', label: 'Subscriptions', icon: 'subs' },
+  { path: '/library', label: 'Library', icon: 'library' },
+  { path: '/history', label: 'History', icon: 'history' },
+  { path: '/downloads', label: 'Saved & downloads', icon: 'download' },
+  { path: '/settings', label: 'Settings', icon: 'settings' },
+];
+
+const ctx = {
+  state: { settings: {}, history: [], subscriptions: [], playlists: [], saved: [], likes: [], notifications: [] },
+  cancelled: false,
+  shortMuted: true,
+  setQuery(p) {
+    const q = new URLSearchParams(p).toString();
+    history.replaceState(null, '', `#/search${q ? '?' + q : ''}`);
+  },
+  navigate(path) {
+    if (location.hash === '#' + path) return render(true);
+    location.hash = path;
+  },
+  rerender() {
+    render(true);
+  },
+  applyTheme(mode) {
+    const dark = mode === 'dark' || (mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    document.querySelector('meta[name="theme-color"]').setAttribute('content', dark ? '#141416' : '#fafafa');
+    localStorage.setItem('vidze.theme', mode);
+  },
+  async refreshState() {
+    try {
+      ctx.state = await api.state();
+      paintShell();
+    } catch {}
+  },
+  trackProgress(video) {
+    const now = Date.now();
+    if (ctx._lastTrack && now - ctx._lastTrack < 6000) return;
+    ctx._lastTrack = now;
+    api
+      .addHistory({
+        id: video.id,
+        title: video.title,
+        channel: video.author || video.channel?.name || video.channel || '',
+        channelId: video.channelId || video.channel?.id || '',
+        thumb: video.thumb || (video.thumbnails && video.thumbnails[video.thumbnails.length - 1]) || '',
+        duration: video.duration || '',
+        durationSec: video.durationSec || video.lengthSeconds || 0,
+        position: video.position || 0,
+      })
+      .then(() => {
+        ctx.state.history = ctx.state.history || [];
+      })
+      .catch(() => {});
+  },
+  setResume(v) {
+    ctx._resume = v;
+    paintResume();
+  },
+};
+
+// ---- shell ----------------------------------------------------------------------
+
+function paintShell() {
+  const rail = document.getElementById('rail');
+  const subs = (ctx.state.subscriptions || []).slice(0, 12);
+  rail.innerHTML = `
+    <div class="brand"><span class="brand-mark">${icon('play')}</span>VidZe</div>
+    <nav>${RAIL_NAV.map(
+      (n) => `<a class="rail-link" href="#${n.path}" data-nav="${n.path}">${icon(n.icon)}<span>${n.label}</span></a>`
+    ).join('')}</nav>
+    ${subs.length ? `<div class="rail-sub">Subscriptions</div><div class="rail-subs">${subs
+      .map(
+        (s) => `<a class="rail-sub-item" href="#/channel/${esc(s.id)}" data-nav="/channel/${esc(s.id)}">
+        <span class="avatar">${s.thumb ? `<img src="${esc(s.thumb)}" alt="" onerror="this.remove()">` : esc(initials(s.name))}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis">${esc(s.name)}</span></a>`
+      )
+      .join('')}</div>` : ''}
+  `;
+
+  const unread = (ctx.state.notifications || []).some((n) => !n.read);
+  document.getElementById('topbar').innerHTML = `
+    <a class="brand" href="#/" data-nav="/" style="display:none"></a>
+    <div class="searchbar" id="topsearch" role="search">
+      ${icon('search')}
+      <input id="topq" type="search" placeholder="Search YouTube" enterkeyhint="search" autocomplete="off" aria-label="Search" />
+    </div>
+    <div class="topbar-spacer"></div>
+    <a class="icon-btn" href="#/notifications" data-nav="/notifications" aria-label="Notifications">${icon('bell')}${unread ? '<span class="dot"></span>' : ''}</a>
+    <a class="icon-btn" href="#/you" data-nav="/you" aria-label="You">${icon('user')}</a>
+  `;
+  const tq = document.getElementById('topq');
+  if (tq) {
+    tq.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const v = tq.value.trim();
+      if (v) {
+        ctx.navigate(`/search?q=${encodeURIComponent(v)}`);
+        tq.blur();
+      }
+    });
+  }
+  // Mobile keeps the brand in the topbar; desktop hides it in favour of the rail.
+  const brand = document.querySelector('.topbar .brand');
+  if (brand) {
+    brand.style.display = window.innerWidth < 900 ? 'flex' : 'none';
+    brand.innerHTML = `<span class="brand-mark">${icon('play')}</span>VidZe`;
+  }
+
+  document.getElementById('tabbar').innerHTML = NAV.map(
+    (n) => `<a class="tab" href="#${n.path}" data-nav="${n.path}">${icon(n.icon)}<span>${n.label}</span></a>`
+  ).join('');
+  markActive();
+}
+
+function markActive() {
+  const path = currentPath();
+  const key = path.split('?')[0];
+  document.querySelectorAll('[data-nav]').forEach((a) => {
+    const target = a.dataset.nav || '';
+    const t = target.split('?')[0];
+    const active =
+      t === key ||
+      (t === '/' && key === '/') ||
+      (t !== '/' && t !== '' && key.startsWith(t) && t.length > 1);
+    a.classList.toggle('active', active && (a.classList.contains('tab') || a.classList.contains('rail-link')));
+  });
+}
+
+function paintResume() {
+  const el = document.getElementById('mini');
+  const v = ctx._resume;
+  const path = currentPath();
+  if (!v || path.startsWith('/watch') || path.startsWith('/shorts')) {
+    el.classList.remove('show');
+    return;
+  }
+  const p = ctx.state.history.find((h) => h.id === v.id);
+  const prog = p && p.durationSec ? Math.min(100, (p.position / p.durationSec) * 100) : 0;
+  el.innerHTML = `
+    <img src="${esc(v.thumb)}" alt="" onerror="this.style.display='none'">
+    <div class="t"><b>${esc(v.title)}</b><span>${prog > 2 ? 'Continue watching' : 'Resume'} · ${esc(v.channel || '')}</span></div>
+    <span class="icon-btn" style="width:34px;height:34px">${icon('play')}</span>
+    <span class="mini-bar"><i style="width:${prog}%"></i></span>`;
+  el.classList.add('show');
+  el.onclick = () => ctx.navigate(`/watch/${v.id}`);
+}
+
+// ---- router ---------------------------------------------------------------------
+
+function currentPath() {
+  const h = location.hash.replace(/^#/, '');
+  return h || '/';
+}
+
+let cleanup = null;
+let renderToken = 0;
+
+async function render(force = false) {
+  const token = ++renderToken;
+  const raw = currentPath();
+  const [pathname, query] = raw.split('?');
+  const params = new URLSearchParams(query || '');
+  const view = document.getElementById('view');
+
+  let route = null;
+  for (const r of ROUTES) {
+    const m = pathname.match(r.re);
+    if (m) {
+      route = { ...r, m };
+      break;
+    }
+  }
+  if (!route) {
+    view.innerHTML = `<div class="page"><div class="empty"><h3>Page not found</h3><p>${esc(pathname)}</p>
+      <a class="btn btn-primary" href="#/" data-nav="/">Go home</a></div></div>`;
+    return;
+  }
+  if (route.keys) route.keys.forEach((k, i) => params.set(k, m1(route.m, i)));
+
+  ctx.cancelled = false;
+  if (cleanup) {
+    try {
+      cleanup();
+    } catch {}
+    cleanup = null;
+  }
+  document.querySelectorAll('.sheet, .sheet-backdrop').forEach((n) => n.remove());
+
+  const fn = screens[route.name];
+  if (!fn) return;
+  markActive();
+  try {
+    const out = await fn(view, params, ctx);
+    if (token === renderToken) cleanup = typeof out === 'function' ? out : null;
+    else if (typeof out === 'function') out();
+  } catch (e) {
+    console.error(e);
+    if (token === renderToken) {
+      view.innerHTML = `<div class="page"><div class="error-box"><b>Something broke.</b><br>${esc(e.message)}</div></div>`;
+    }
+  }
+  window.scrollTo({ top: 0 });
+  markActive();
+  paintResume();
+}
+
+function m1(m, i) {
+  return m[i + 1] || '';
+}
+
+// ---- global events ---------------------------------------------------------------
+
+document.addEventListener('click', (e) => {
+  const nav = e.target.closest('[data-nav]');
+  if (nav && nav.dataset.nav) {
+    e.preventDefault();
+    ctx.navigate(nav.dataset.nav);
+    return;
+  }
+  const retry = e.target.closest('[data-retry]');
+  if (retry) {
+    e.preventDefault();
+    ctx.navigate(retry.dataset.retry || '/');
+  }
+});
+
+window.addEventListener('hashchange', () => render());
+window.addEventListener('scroll', () => {
+  document.getElementById('topbar').classList.toggle('scrolled', window.scrollY > 4);
+});
+
+window.addEventListener('resize', () => {
+  const brand = document.querySelector('.topbar .brand');
+  if (brand) brand.style.display = window.innerWidth < 900 ? 'flex' : 'none';
+});
+
+// Keyboard: "/" focuses search
+document.addEventListener('keydown', (e) => {
+  if (e.key === '/' && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+    e.preventDefault();
+    const q = document.getElementById('topq');
+    if (q) q.focus();
+    else ctx.navigate('/search');
+  }
+});
+
+// Surface a script error instead of failing silently: a blank card is worse than
+// a line of text that says what broke.
+window.addEventListener('error', (e) => {
+  if (e && e.message && !/ResizeObserver/.test(e.message)) toast('Something went wrong: ' + e.message);
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const msg = (e.reason && (e.reason.message || e.reason)) || '';
+  if (msg) toast('Something went wrong: ' + String(msg).slice(0, 90));
+});
+
+// ---- boot ------------------------------------------------------------------------
+
+async function boot() {
+  const stored = localStorage.getItem('vidze.theme') || 'system';
+  ctx.applyTheme(stored);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    if ((ctx.state.settings.theme || stored) === 'system') ctx.applyTheme('system');
+  });
+
+  paintShell();
+  try {
+    ctx.state = await api.state();
+  } catch (e) {
+    toast('The server is not answering.');
+  }
+  if (ctx.state.settings && ctx.state.settings.theme) ctx.applyTheme(ctx.state.settings.theme);
+  paintShell();
+  paintResume();
+  await render();
+
+  // A gentle health ping so a broken YouTube session is visible early.
+  api
+    .health()
+    .then((h) => {
+      if (!h.search) toast('YouTube search is not answering — some screens may be empty.');
+    })
+    .catch(() => {});
+}
+
+boot();
