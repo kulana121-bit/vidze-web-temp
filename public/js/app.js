@@ -1,8 +1,8 @@
 /* VidZe web — shell, router and app state. */
 
-import { api } from './api.js';
-import { icon, esc, initials, toast } from './ui.js';
-import { screens } from './screens.js';
+import { api } from './api.js?v=3';
+import { icon, esc, initials, toast } from './ui.js?v=3';
+import { screens } from './screens.js?v=3';
 
 const ROUTES = [
   { re: /^\/?$/, name: 'home' },
@@ -55,7 +55,8 @@ const ctx = {
     if (location.hash === '#' + path) return render(true);
     location.hash = path;
   },
-  rerender() {
+  async rerender() {
+    await ctx.refreshState();
     render(true);
   },
   applyTheme(mode) {
@@ -128,6 +129,28 @@ function paintShell() {
   `;
   const tq = document.getElementById('topq');
   if (tq) {
+    let sugBox = document.getElementById('top-sug');
+    if (!sugBox) { sugBox = document.createElement('div'); sugBox.id = 'top-sug'; sugBox.className = 'top-sug'; document.body.appendChild(sugBox); }
+    let sugTimer = null;
+    tq.addEventListener('input', () => {
+      clearTimeout(sugTimer);
+      const v = tq.value.trim();
+      if (v.length < 2) { sugBox.innerHTML = ''; sugBox.style.display = 'none'; return; }
+      sugTimer = setTimeout(async () => {
+        try {
+          const s = await api.suggest(v);
+          if (!s.suggestions.length || tq.value.trim() !== v) return;
+          const r = tq.getBoundingClientRect();
+          sugBox.style.cssText = `display:block;left:${r.left}px;top:${r.bottom + 6}px;width:${Math.max(r.width, 260)}px`;
+          sugBox.innerHTML = `<div class="suggestions" style="margin:0">${s.suggestions.slice(0, 8).map((t) => `<button class="suggestion" data-topsug="${esc(t)}">${icon('search')}<span>${esc(t)}</span></button>`).join('')}</div>`;
+          sugBox.querySelectorAll('[data-topsug]').forEach((b) => b.addEventListener('click', () => {
+            sugBox.style.display = 'none'; tq.value = b.dataset.topsug;
+            ctx.navigate(`/search?q=${encodeURIComponent(b.dataset.topsug)}`);
+          }));
+        } catch {}
+      }, 220);
+    });
+    tq.addEventListener('blur', () => setTimeout(() => { sugBox.style.display = 'none'; }, 180));
     tq.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter') return;
       const v = tq.value.trim();
