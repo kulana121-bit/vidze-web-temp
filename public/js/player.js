@@ -19,8 +19,8 @@
  *    progressive MP4 (itag 18, 360p) — lower quality, but it always plays.
  */
 
-import { mediaUrl } from './api.js';
-import { fmtDuration, esc } from './ui.js';
+import { mediaUrl } from './api.js?v=3';
+import { fmtDuration, esc } from './ui.js?v=3';
 
 const CHUNK = 1.6 * 1024 * 1024;
 const AHEAD_SECONDS = 36;
@@ -90,7 +90,7 @@ export class VidZePlayer {
           <span class="pc-time" data-dur>0:00</span>
         </div>
         <div class="pc-row">
-          <button class="pc-btn big" data-play aria-label="Play"></button>
+          <button class="pc-btn big" data-play aria-label="Play">${PLAY}</button>
           <button class="pc-btn" data-next aria-label="Next">${NEXT}</button>
           <button class="pc-btn" data-mute aria-label="Mute">${VOL}</button>
           <div style="flex:1"></div>
@@ -132,15 +132,18 @@ export class VidZePlayer {
 
     const showChrome = () => {
       s.classList.add('show-chrome');
+      s.closest('.stage')?.classList.add('show-chrome');
       clearTimeout(this._hideTimer);
       this._hideTimer = setTimeout(() => {
-        if (!v.paused) s.classList.remove('show-chrome');
+        if (!v.paused) { s.classList.remove('show-chrome'); s.closest('.stage')?.classList.remove('show-chrome'); }
       }, 2600);
     };
+    this._showChrome = showChrome;
     s.addEventListener('pointermove', showChrome);
     s.addEventListener('pointerdown', showChrome);
+    s.addEventListener('mouseenter', showChrome);
     s.addEventListener('mouseleave', () => {
-      if (!v.paused) s.classList.remove('show-chrome');
+      if (!v.paused) { s.classList.remove('show-chrome'); s.closest('.stage')?.classList.remove('show-chrome'); }
     });
 
     this.center.addEventListener('click', () => this.toggle());
@@ -189,16 +192,15 @@ export class VidZePlayer {
       this.playBtn.innerHTML = PLAY;
       this.playBtn.setAttribute('aria-label', 'Play');
       if (!v.ended) this.center.style.display = 'grid';
-      s.classList.add('show-chrome');
+      showChrome();
+      clearTimeout(this._hideTimer); // stay visible while paused
     });
     v.addEventListener('timeupdate', () => this._onTime());
     v.addEventListener('progress', () => this._paintBuffer());
     v.addEventListener('durationchange', () => {
       this.durEl.textContent = fmtTime(this.duration());
     });
-    v.addEventListener('volumechange', () => {
-      this.chrome.querySelector('[data-mute]').innerHTML = v.muted || v.volume === 0 ? MUTE : VOL;
-    });
+    v.addEventListener('volumechange', () => this._paintMute());
     v.addEventListener('ended', () => {
       this.center.style.display = 'grid';
       this.opts.onEnded && this.opts.onEnded();
@@ -254,13 +256,12 @@ export class VidZePlayer {
     if (quality) this.quality = quality;
     this.titleEl.textContent = data.title || '';
     const poster = (data.thumbnails && data.thumbnails[data.thumbnails.length - 1]) || '';
-    if (poster) {
+    if (poster && !this.opts.noPoster) {
       this.poster.src = poster;
-      this.stage.style.backgroundImage = `url("${poster}")`;
-      this.stage.style.backgroundSize = 'cover';
-      this.stage.style.backgroundPosition = 'center';
-      this.stage.style.backgroundRepeat = 'no-repeat';
+    } else {
+      this.poster.style.display = 'none';
     }
+    this.stage.style.backgroundImage = 'none';
     this.durEl.textContent = fmtTime(data.lengthSeconds || 0);
 
     this._pickFormats();
@@ -313,18 +314,42 @@ export class VidZePlayer {
     const vol = Math.min(1, Math.max(0, v));
     if (this._companion) { this._companion.volume = vol; if (vol > 0) this._companion.muted = false; }
     else { this.video.volume = vol; if (vol > 0) this.video.muted = false; }
+    this._paintMute();
   }
 
+  _paintMute() {
+    const el = this._companion || this.video;
+    const btn = this.chrome.querySelector('[data-mute]');
+    const muted = el.muted || el.volume === 0;
+    btn.innerHTML = muted ? MUTE : VOL;
+    btn.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
+  }
   toggleMute() {
     const el = this._companion || this.video;
     el.muted = !el.muted;
+    if (!el.muted && el.volume === 0) el.volume = 0.8;
+    this._paintMute();
+    this._showChrome && this._showChrome();
+  }
+  // Shorts sound button drives the companion audio (picture element stays muted)
+  setMuted(m) {
+    if (this._companion) this._companion.muted = m;
+    else this.video.muted = m;
+    this._paintMute();
   }
 
   toggleFull() {
+    if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
     const el = this.stage.closest('.stage') || this.stage;
-    if (document.fullscreenElement) document.exitFullscreen();
-    else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
-    else if (this.video.webkitEnterFullscreen) this.video.webkitEnterFullscreen();
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (req) {
+      const r = req.call(el);
+      if (r && r.catch) r.catch(() => {
+        if (this.video.webkitEnterFullscreen) this.video.webkitEnterFullscreen();
+        else this._toast('Fullscreen is not available here.');
+      });
+    } else if (this.video.webkitEnterFullscreen) this.video.webkitEnterFullscreen();
+    else this._toast('Fullscreen is not available here.');
   }
 
   async toggleCaptions() {
@@ -665,7 +690,7 @@ export class VidZePlayer {
     if (!url || this._companion) return;
     const a = document.createElement('audio');
     a.src = mediaUrl(url); a.preload = 'auto';
-    a.volume = this.video.volume; a.muted = this.video.muted;
+    a.volume = this.video.volume; a.muted = this.opts.muted != null ? this.opts.muted : this.video.muted;
     document.body.appendChild(a);
     this._companion = a;
     this.video.muted = true;
