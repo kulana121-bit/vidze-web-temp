@@ -1,8 +1,8 @@
 /* VidZe web — shell, router and app state. */
 
-import { api } from './api.js?v=7';
-import { icon, esc, initials, toast } from './ui.js?v=7';
-import { screens } from './screens.js?v=7';
+import { api } from './api.js?v=8';
+import { icon, esc, initials, toast } from './ui.js?v=8';
+import { screens } from './screens.js?v=8';
 
 const ROUTES = [
   { re: /^\/?$/, name: 'home' },
@@ -93,6 +93,32 @@ const ctx = {
   },
   setResume(v) {
     ctx._resume = v;
+    paintResume();
+  },
+  // Floating mini-player: the live player element is moved, not recreated,
+  // so playback (video + companion audio) never interrupts.
+  adoptMini(player, meta) {
+    if (ctx._mini && ctx._mini.player !== player) ctx.closeMini();
+    ctx._mini = { player, meta };
+    player._miniMode = true;
+    paintMiniPlayer();
+  },
+  takeMini(id) {
+    if (!ctx._mini) return null;
+    if (ctx._mini.meta.id !== id) { ctx.closeMini(); return null; }
+    const m = ctx._mini; ctx._mini = null;
+    m.player._miniMode = false;
+    const el = document.getElementById('mini');
+    el.classList.remove('show', 'playing-mini');
+    el.innerHTML = '';
+    return m;
+  },
+  closeMini() {
+    if (!ctx._mini) return;
+    const m = ctx._mini; ctx._mini = null;
+    try { m.player.destroy(); } catch {}
+    const el = document.getElementById('mini');
+    el.classList.remove('show', 'playing-mini'); el.innerHTML = '';
     paintResume();
   },
 };
@@ -195,8 +221,31 @@ function markActive() {
   });
 }
 
-function paintResume() {
+function paintMiniPlayer() {
   const el = document.getElementById('mini');
+  const m = ctx._mini;
+  if (!m) return;
+  el.className = 'mini playing-mini show';
+  el.innerHTML = `<div class="mini-stage"></div>
+    <div class="mini-meta"><div class="t"><b>${esc(m.meta.title)}</b><span>${esc(m.meta.channel || '')}</span></div>
+    <button class="icon-btn" data-mini-play aria-label="Play or pause">${icon(m.player.paused ? 'play' : 'pause')}</button>
+    <button class="icon-btn" data-mini-close aria-label="Close miniplayer">${icon('close')}</button></div>`;
+  el.querySelector('.mini-stage').appendChild(m.player.stage);
+  m.player.opts.onPlayState = (playing) => {
+    const b = el.querySelector('[data-mini-play]');
+    if (b) b.innerHTML = icon(playing ? 'pause' : 'play');
+  };
+  el.querySelector('[data-mini-play]').addEventListener('click', (e) => { e.stopPropagation(); m.player.toggle(); });
+  el.querySelector('[data-mini-close]').addEventListener('click', (e) => { e.stopPropagation(); ctx.closeMini(); });
+  el.querySelector('.mini-stage').addEventListener('click', () => ctx.navigate(`/watch/${m.meta.id}`));
+  el.querySelector('.mini-meta .t').addEventListener('click', () => ctx.navigate(`/watch/${m.meta.id}`));
+  el.onclick = null;
+}
+
+function paintResume() {
+  if (ctx._mini) { paintMiniPlayer(); return; }
+  const el = document.getElementById('mini');
+  el.classList.remove('playing-mini');
   const v = ctx._resume;
   const path = currentPath();
   if (!v || path.startsWith('/watch') || path.startsWith('/shorts')) {
@@ -247,6 +296,10 @@ async function render(force = false) {
   if (route.keys) route.keys.forEach((k, i) => params.set(k, m1(route.m, i)));
 
   closeSuggestions();
+  ctx._nextRoute = route.name;
+  document.body.classList.toggle('route-watch', route.name === 'watch');
+  document.body.classList.toggle('route-shorts', route.name === 'shorts');
+  document.body.classList.remove('nav-reveal');
   if (route.name === 'search') { const tq = document.getElementById('topq'); if (tq) tq.value = params.get('q') || ''; }
   ctx.cancelled = false;
   if (cleanup) {
@@ -297,9 +350,20 @@ document.addEventListener('click', (e) => {
 });
 
 window.addEventListener('hashchange', () => { closeSuggestions(); render(); });
+let lastScrollY = 0;
 window.addEventListener('scroll', () => {
   document.getElementById('topbar').classList.toggle('scrolled', window.scrollY > 4);
-});
+  if (document.body.classList.contains('route-watch')) {
+    const y = window.scrollY;
+    if (y < 80 || y < lastScrollY - 24) document.body.classList.add('nav-reveal');
+    else if (y > lastScrollY + 24 && y > 240) document.body.classList.remove('nav-reveal');
+    lastScrollY = y;
+  }
+}, { passive: true });
+document.addEventListener('pointermove', (e) => {
+  if (document.body.classList.contains('route-watch') && e.clientY < 72)
+    document.body.classList.add('nav-reveal');
+}, { passive: true });
 
 window.addEventListener('resize', () => {
   const brand = document.querySelector('.topbar .brand');
