@@ -642,7 +642,7 @@ export async function shorts(root, params, ctx) {
     const sec = shell.querySelector(`.short[data-i="${i}"]`);
     const id = sec.dataset.id;
     const holder = document.createElement('div');
-    holder.style.cssText = 'position:absolute;inset:0;z-index:1';
+    holder.style.cssText = 'position:absolute;top:0;bottom:0;left:50%;transform:translateX(-50%);width:min(100vw,calc(100dvh * 9 / 16));z-index:1;pointer-events:none;overflow:hidden;background:#000';
     sec.appendChild(holder);
     const p = new VidZePlayer(holder, { quality: ctx.state.settings.quality || 'auto', isActive: () => true });
     players.set(i, p);
