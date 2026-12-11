@@ -19,8 +19,8 @@
  *    progressive MP4 (itag 18, 360p) — lower quality, but it always plays.
  */
 
-import { mediaUrl } from './api.js?v=9';
-import { fmtDuration, esc } from './ui.js?v=9';
+import { mediaUrl } from './api.js?v=10';
+import { fmtDuration, esc } from './ui.js?v=10';
 
 const CHUNK = 1.6 * 1024 * 1024;
 const AHEAD_SECONDS = 36;
@@ -156,6 +156,7 @@ export class VidZePlayer {
 
     this.center.addEventListener('click', () => this.toggle());
     v.addEventListener('click', () => {
+      if (this._miniMode) return; // mini tap = return to watch, never toggle
       clearTimeout(this._clickTimer);
       this._clickTimer = setTimeout(() => this.toggle(), 260);
     });
@@ -393,6 +394,24 @@ export class VidZePlayer {
       this.center.style.display = 'grid';
       this._toast('Tap play to start — the browser blocked autoplay.');
     });
+  }
+
+  // After the stage element is moved (mini -> watch), browsers may pause the
+  // media on detach and a synchronous play() can be interrupted. Resume in
+  // rAF, again on canplay, and once more shortly after — only if it was
+  // playing before the move (user-paused stays paused).
+  resumeAfterMove(wasPlaying) {
+    clearTimeout(this._clickTimer); // kill any pending single-click toggle
+    if (!wasPlaying || this.destroyed) return;
+    let tries = 0;
+    const attempt = () => {
+      if (this.destroyed || tries++ > 3) return;
+      if (this.paused) this.play();
+      if (this.paused && tries <= 3) setTimeout(attempt, 350);
+    };
+    requestAnimationFrame(attempt);
+    this.video.addEventListener('canplay', attempt, { once: true });
+    setTimeout(attempt, 700);
   }
 
   seek(t) {
