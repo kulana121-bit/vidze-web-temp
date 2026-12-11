@@ -334,7 +334,15 @@ function m1(m, i) {
 
 // ---- global events ---------------------------------------------------------------
 
-document.addEventListener('click', (e) => {
+document.addEventListener('click', async (e) => {
+  const hide = e.target.closest('[data-hide]');
+  if (hide) {
+    e.preventDefault(); e.stopPropagation();
+    await api.hideVideo({ id: hide.dataset.hide, title: hide.dataset.hideTitle || '', channel: hide.dataset.hideChannel || '' });
+    hide.closest('.card, .row')?.remove();
+    toast('Got it — we will show less like this');
+    return;
+  }
   if (!e.target.closest('#topsearch') && !e.target.closest('#top-sug')) closeSuggestions();
   const nav = e.target.closest('[data-nav]');
   if (nav && nav.dataset.nav) {
