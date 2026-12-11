@@ -1,8 +1,8 @@
 /* VidZe web — shell, router and app state. */
 
-import { api } from './api.js?v=3';
-import { icon, esc, initials, toast } from './ui.js?v=3';
-import { screens } from './screens.js?v=3';
+import { api } from './api.js?v=4';
+import { icon, esc, initials, toast } from './ui.js?v=4';
+import { screens } from './screens.js?v=4';
 
 const ROUTES = [
   { re: /^\/?$/, name: 'home' },
