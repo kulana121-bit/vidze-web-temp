@@ -19,8 +19,8 @@
  *    progressive MP4 (itag 18, 360p) — lower quality, but it always plays.
  */
 
-import { mediaUrl } from './api.js?v=4';
-import { fmtDuration, esc } from './ui.js?v=4';
+import { mediaUrl } from './api.js?v=5';
+import { fmtDuration, esc } from './ui.js?v=5';
 
 const CHUNK = 1.6 * 1024 * 1024;
 const AHEAD_SECONDS = 36;
@@ -147,8 +147,18 @@ export class VidZePlayer {
     });
 
     this.center.addEventListener('click', () => this.toggle());
-    v.addEventListener('click', () => this.toggle());
-    v.addEventListener('dblclick', () => this.toggleFull());
+    v.addEventListener('click', () => {
+      clearTimeout(this._clickTimer);
+      this._clickTimer = setTimeout(() => this.toggle(), 260);
+    });
+    v.addEventListener('dblclick', (e) => {
+      clearTimeout(this._clickTimer);
+      const r = v.getBoundingClientRect();
+      const frac = r.width ? (e.clientX - r.left) / r.width : 0.5;
+      if (frac < 0.35) { this.seek(this.video.currentTime - 10); this._toast('-10s'); }
+      else if (frac > 0.65) { this.seek(this.video.currentTime + 10); this._toast('+10s'); }
+      else this.toggleFull();
+    });
 
     this.playBtn.addEventListener('click', () => this.toggle());
     this.chrome.querySelector('[data-back]').addEventListener('click', () => history.back());
@@ -166,16 +176,28 @@ export class VidZePlayer {
       if (dur) this.seek(frac * dur);
     };
     let dragging = false;
+    const preview = (clientX) => { // paint only; real seek happens once, on release
+      const r = this.scrub.getBoundingClientRect();
+      const frac = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+      this.fill.style.width = frac * 100 + '%';
+      this.knob.style.left = frac * 100 + '%';
+      const dur = this.duration();
+      if (dur) this.curEl.textContent = fmtTime(frac * dur);
+    };
     this.scrub.addEventListener('pointerdown', (e) => {
       dragging = true;
       this.scrub.setPointerCapture(e.pointerId);
-      seekTo(e.clientX);
+      preview(e.clientX);
     });
-    this.scrub.addEventListener('pointermove', (e) => dragging && seekTo(e.clientX));
-    this.scrub.addEventListener('pointerup', (e) => {
+    this.scrub.addEventListener('pointermove', (e) => dragging && preview(e.clientX));
+    const endScrub = (e) => {
+      if (!dragging) return;
       dragging = false;
-      this.scrub.releasePointerCapture(e.pointerId);
-    });
+      try { this.scrub.releasePointerCapture(e.pointerId); } catch {}
+      seekTo(e.clientX);
+    };
+    this.scrub.addEventListener('pointerup', endScrub);
+    this.scrub.addEventListener('pointercancel', endScrub);
 
     v.addEventListener('playing', () => {
       v.classList.add('ready');
@@ -276,7 +298,7 @@ export class VidZePlayer {
 
   toggle() {
     if (this.video.paused) {
-      if (this._companion) { this._companion.currentTime = this.video.currentTime; this._companion.play().catch(() => {}); }
+      if (this._companion) { if (Math.abs(this._companion.currentTime - this.video.currentTime) > 1) this._companion.currentTime = this.video.currentTime; this._companion.play().catch(() => {}); }
       this.video.play().catch(() => {
         this.center.style.display = 'grid';
         this._toast('Tap play to start — the browser blocked autoplay.');
@@ -286,8 +308,14 @@ export class VidZePlayer {
 
   seek(t) {
     const dur = this.duration();
-    const target = Math.max(0, Math.min(dur - 0.25, t));
-    this.video.currentTime = target;
+    const target = Math.max(0, Math.min(dur ? dur - 0.25 : t, t));
+    this._seekSuppressUntil = Date.now() + 2500; // no drift correction mid-seek
+    const wasPlaying = !this.video.paused;
+    try { this.video.currentTime = target; } catch {}
+    if (this._companion) {
+      try { this._companion.currentTime = target; } catch {}
+      if (wasPlaying) this._companion.play().catch(() => {});
+    }
     if (this.fallback) return;
     const buffered = this._buffered();
     const covered = buffered && buffered.start <= target + 0.4 && buffered.end >= target + 0.6;
@@ -672,6 +700,7 @@ export class VidZePlayer {
       this.status.innerHTML = `<div style="color:#fff;text-align:center;padding:20px;font-size:13px">This video can’t be played here.<br>Try again in a moment.</div>`;
       return;
     }
+    this.video.preload = 'auto';
     this.video.src = mediaUrl(p.url);
     this.video.load();
     this._startCompanionAudio(startAt);
@@ -700,17 +729,39 @@ export class VidZePlayer {
     document.body.appendChild(a);
     this._companion = a;
     this.video.muted = true;
+    let lastFix = 0;
     const sync = () => {
       if (this.destroyed) return;
-      if (this.video.paused) { if (!a.paused) a.pause(); return; }
-      if (Math.abs(a.currentTime - this.video.currentTime) > 0.4) a.currentTime = this.video.currentTime;
+      if (this.video.paused || this._buffering) { if (!a.paused) a.pause(); return; }
       if (a.paused) a.play().catch(() => {});
+      if (this.video.seeking || Date.now() < (this._seekSuppressUntil || 0)) return;
+      const drift = a.currentTime - this.video.currentTime;
+      if (Math.abs(drift) > 1.0) {
+        if (Date.now() - lastFix < 2000) return; // max one hard correction / 2s
+        lastFix = Date.now();
+        try { a.currentTime = this.video.currentTime; } catch {}
+        a.playbackRate = 1;
+      } else if (Math.abs(drift) > 0.25) {
+        a.playbackRate = drift > 0 ? 0.95 : 1.05; // gentle nudge, no seek
+      } else if (a.playbackRate !== 1) a.playbackRate = 1;
     };
-    a.addEventListener('loadedmetadata', () => { a.currentTime = startAt || this.video.currentTime; sync(); }, { once: true });
+    const onWaiting = () => { this._buffering = true; if (!a.paused) a.pause(); };
+    const onReady = () => {
+      this._buffering = false;
+      if (this.video.paused) return;
+      if (Math.abs(a.currentTime - this.video.currentTime) > 1) { try { a.currentTime = this.video.currentTime; } catch {} }
+      a.playbackRate = 1;
+      a.play().catch(() => {});
+    };
+    a.addEventListener('loadedmetadata', () => { try { a.currentTime = startAt || this.video.currentTime; } catch {} sync(); }, { once: true });
     this.video.addEventListener('play', sync);
     this.video.addEventListener('pause', sync);
-    this.video.addEventListener('seeked', sync);
+    this.video.addEventListener('seeked', () => { this._seekSuppressUntil = 0; onReady(); });
     this.video.addEventListener('timeupdate', sync);
+    this.video.addEventListener('waiting', onWaiting);
+    this.video.addEventListener('stalled', onWaiting);
+    this.video.addEventListener('canplay', onReady);
+    this.video.addEventListener('playing', onReady);
     this._companionSync = sync;
   }
 
