@@ -19,8 +19,8 @@
  *    progressive MP4 (itag 18, 360p) — lower quality, but it always plays.
  */
 
-import { mediaUrl } from './api.js?v=8';
-import { fmtDuration, esc } from './ui.js?v=8';
+import { mediaUrl } from './api.js?v=9';
+import { fmtDuration, esc } from './ui.js?v=9';
 
 const CHUNK = 1.6 * 1024 * 1024;
 const AHEAD_SECONDS = 36;
@@ -231,6 +231,7 @@ export class VidZePlayer {
       this.status.style.display = 'none';
     });
     v.addEventListener('play', () => {
+      document.body.classList.add('player-playing');
       this.playBtn.innerHTML = PAUSE;
       this.playBtn.setAttribute('aria-label', 'Pause');
       this.center.style.display = 'none';
@@ -238,6 +239,8 @@ export class VidZePlayer {
       if (this.opts.onPlayState) this.opts.onPlayState(true);
     });
     v.addEventListener('pause', () => {
+      document.body.classList.remove('player-playing');
+      document.body.classList.add('nav-reveal'); // paused: nav comes back
       this.playBtn.innerHTML = PLAY;
       this.playBtn.setAttribute('aria-label', 'Play');
       if (!v.ended) this.center.style.display = 'grid';
@@ -257,7 +260,8 @@ export class VidZePlayer {
       this.opts.onEnded && this.opts.onEnded();
     });
     v.addEventListener('error', () => {
-      if (this.fallback || this.destroyed) return;
+      if (this.destroyed) return;
+      if (this.fallback) { this.center.style.display = 'grid'; return; }
       this._toast('Playback problem — switching to the basic stream.');
       this._useProgressive(this.video.currentTime);
     });
@@ -368,13 +372,27 @@ export class VidZePlayer {
       this._paintPlayState();
       return;
     }
-    if (this.video.paused) {
-      if (this._companion) { if (Math.abs(this._companion.currentTime - this.video.currentTime) > 1) this._companion.currentTime = this.video.currentTime; this._companion.play().catch(() => {}); }
-      this.video.play().catch(() => {
-        this.center.style.display = 'grid';
-        this._toast('Tap play to start — the browser blocked autoplay.');
-      });
-    } else this.video.pause();
+    if (this.video.paused) this.play();
+    else this.video.pause();
+  }
+
+  // Explicit user-gesture play: starts picture + companion, revives a dead src.
+  play() {
+    if (this.audioOnly && this._companion) { this._companion.play().catch(() => {}); this._paintPlayState(); return; }
+    if (!this.video.src || this.video.error) { // direct-reload / errored stream
+      const at = this._pendingStart || this.currentTime || 0;
+      this.fallback = false;
+      this._useProgressive(at);
+      return;
+    }
+    if (this._companion) {
+      if (Math.abs(this._companion.currentTime - this.video.currentTime) > 1) { try { this._companion.currentTime = this.video.currentTime; } catch {} }
+      this._companion.play().catch(() => {});
+    }
+    this.video.play().catch(() => {
+      this.center.style.display = 'grid';
+      this._toast('Tap play to start — the browser blocked autoplay.');
+    });
   }
 
   seek(t) {
@@ -406,23 +424,48 @@ export class VidZePlayer {
       let pick;
       if (q === 'auto') pick = ladder.filter((f) => f.height <= (this.data.activeHeight || 720)).pop() || ladder[0];
       else pick = ladder.filter((f) => f.height <= Number(q)).pop() || ladder[0];
-      if (!pick || pick.height === this.activeHeight) { if (pick) this._toast(pick.height + 'p'); return; }
+      if (!pick || (pick.height === this.activeHeight && !this.video.error)) { if (pick) this._toast(pick.height + 'p'); return; }
       const at = this.currentTime, wasPlaying = !this.paused;
-      this.activeHeight = pick.height;
-      this._seekSuppressUntil = Date.now() + 3000;
-      this.video.src = mediaUrl(pick.url);
-      this.video.load();
-      this.video.addEventListener('loadedmetadata', () => {
-        try { this.video.currentTime = at; } catch {}
-        if (wasPlaying && !this.audioOnly) this.video.play().catch(() => {});
-      }, { once: true });
-      this._toast('Quality ' + pick.height + 'p');
+      const prev = ladder.find((f) => f.height === this.activeHeight && f.url !== pick.url) || null;
+      this._switchRendition(pick, at, wasPlaying, prev);
       return;
     }
     const at = this.video.currentTime;
     this._pickFormats();
     if (!this.formats || !this.formats.video) return;
     this._restartPump(at, true);
+  }
+
+  // Switch src keeping position; on error/timeout revert to previous rendition.
+  _switchRendition(pick, at, wasPlaying, prev) {
+    this._seekSuppressUntil = Date.now() + 4000;
+    this.status.style.display = 'none';
+    let settled = false;
+    const cleanup = () => { clearTimeout(timer); this.video.removeEventListener('error', onErr); this.video.removeEventListener('canplay', onOk); };
+    const onOk = () => {
+      if (settled) return; settled = true; cleanup();
+      this.activeHeight = pick.height;
+      try { this.video.currentTime = at; } catch {}
+      if (this._companion) { try { this._companion.currentTime = at; } catch {} }
+      if (wasPlaying && !this.audioOnly) { this.video.play().catch(() => {}); this._companion?.play().catch(() => {}); }
+      else this._paintPlayState();
+      this._toast('Quality ' + pick.height + 'p');
+    };
+    const onErr = () => {
+      if (settled) return; settled = true; cleanup();
+      if (prev && prev.url !== pick.url) {
+        this._toast(pick.height + 'p unavailable — back to ' + prev.height + 'p');
+        this._switchRendition(prev, at, wasPlaying, null);
+      } else {
+        this.center.style.display = 'grid';
+        this._toast('That quality could not play — tap play to retry.');
+      }
+    };
+    const timer = setTimeout(() => { if (this.video.readyState < 3) onErr(); }, 12000);
+    this.video.addEventListener('error', onErr);
+    this.video.addEventListener('canplay', onOk);
+    this.video.src = mediaUrl(pick.url);
+    this.video.load();
   }
 
   setSpeed(rate, silent = false) {
@@ -589,6 +632,7 @@ export class VidZePlayer {
 
   destroy() {
     this.destroyed = true;
+    document.body.classList.remove('player-playing');
     clearTimeout(this._sleepTimer);
     if (this._docAbort) this._docAbort.abort();
     this._abortPump();
@@ -860,12 +904,16 @@ export class VidZePlayer {
     if (this.destroyed || (this.fallback && this.video.src)) return;
     this.fallback = true;
     this._abortPump();
-    const p = (this.data.progressive || [])[0];
+    const ladder = (this.data.progressive || []).filter((f) => f.url && f.height <= 1080).slice().sort((a, b) => a.height - b.height);
+    const want = this.quality === 'auto' ? (this.data.activeHeight || 720) : Number(this.quality) || 720;
+    const p = ladder.filter((f) => f.height <= want).pop() || ladder[0];
+    this._pendingStart = startAt;
     if (!p) {
       this.status.style.display = 'grid';
       this.status.innerHTML = `<div style="color:#fff;text-align:center;padding:20px;font-size:13px">This video can’t be played here.<br>Try again in a moment.</div>`;
       return;
     }
+    this.activeHeight = p.height;
     this.video.preload = 'auto';
     this.video.src = mediaUrl(p.url);
     this.video.load();
