@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js';
-import { VidZePlayer } from './player.js';
+import { api, mediaUrl } from './api.js?v=3';
+import { VidZePlayer } from './player.js?v=3';
 import {
   icon,
   esc,
@@ -25,7 +25,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js';
+} from './ui.js?v=3';
 
 const chips = (items, active) =>
   `<div class="chips">${items
@@ -460,12 +460,13 @@ export async function watch(root, params, ctx) {
     const best = (data.video.progressive || [])[0] || null;
     if (!best) return toast('No downloadable stream for this video.');
     const a = document.createElement('a');
-    a.href = `${mediaUrl(best.url)}&download=1&name=${encodeURIComponent(v.title.slice(0, 60))}`;
-    a.download = `${v.title.slice(0, 60)}.mp4`;
+    a.href = mediaUrl(best.url);
+    a.target = '_blank';
+    a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     a.remove();
-    toast(`Downloading ${best.qualityLabel || ''}…`);
+    toast(`Opened ${best.qualityLabel || ''} stream in a new tab — long-press / right-click to save it.`);
   });
 
   const desc = root.querySelector('[data-desc]');
@@ -642,16 +643,16 @@ export async function shorts(root, params, ctx) {
     const sec = shell.querySelector(`.short[data-i="${i}"]`);
     const id = sec.dataset.id;
     const holder = document.createElement('div');
-    holder.style.cssText = 'position:absolute;top:0;bottom:0;left:50%;transform:translateX(-50%);width:min(100vw,calc(100dvh * 9 / 16));z-index:1;pointer-events:none;overflow:hidden;background:#000';
+    holder.className = 'short-holder';
     sec.appendChild(holder);
-    const p = new VidZePlayer(holder, { quality: ctx.state.settings.quality || 'auto', isActive: () => true });
+    const p = new VidZePlayer(holder, { quality: ctx.state.settings.quality || 'auto', isActive: () => true, noPoster: true, ambient: false, muted: ctx.shortMuted !== false });
     players.set(i, p);
     try {
       const data = await api.watch(id);
       if (!players.has(i)) return;
       await p.load(data.video, { startAt: 0 });
       p.video.loop = true;
-      p.video.muted = ctx.shortMuted !== false;
+      p.setMuted(ctx.shortMuted !== false);
       p.chrome.querySelector('.pc-bottom').style.display = 'none';
       p.chrome.querySelector('.pc-top').style.display = 'none';
       p.video.addEventListener('playing', () => {
@@ -686,7 +687,9 @@ export async function shorts(root, params, ctx) {
     const p = players.get(i);
     if (e.target.closest('[data-mute]')) {
       ctx.shortMuted = !ctx.shortMuted;
-      for (const [, pl] of players) pl.video.muted = ctx.shortMuted;
+      for (const [, pl] of players) pl.setMuted(ctx.shortMuted);
+      shell.querySelectorAll('[data-mute] span').forEach((el) => { el.textContent = ctx.shortMuted ? 'Muted' : 'Sound on'; });
+      toast(ctx.shortMuted ? 'Muted' : 'Sound on');
       return;
     }
     if (e.target.closest('[data-like]')) {
@@ -707,9 +710,17 @@ export async function shorts(root, params, ctx) {
     }
   });
 
+  const onKey = (e) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const next = Math.min(list.length - 1, Math.max(0, current + (e.key === 'ArrowDown' ? 1 : -1)));
+    shell.querySelector(`.short[data-i="${next}"]`)?.scrollIntoView({ behavior: 'smooth' });
+  };
+  document.addEventListener('keydown', onKey);
   setTimeout(() => play(0), 60);
 
   return () => {
+    document.removeEventListener('keydown', onKey);
     io.disconnect();
     for (const [, p] of players) p.destroy();
     players.clear();
@@ -1119,12 +1130,13 @@ export async function downloads(root, params, ctx) {
         const best = (data.video.progressive || [])[0];
         if (!best) throw new Error('no stream');
         const a = document.createElement('a');
-        a.href = `${mediaUrl(best.url)}&download=1&name=${encodeURIComponent(data.video.title.slice(0, 60))}`;
-        a.download = `${data.video.title.slice(0, 60)}.mp4`;
+        a.href = mediaUrl(best.url);
+        a.target = '_blank';
+        a.rel = 'noopener';
         document.body.appendChild(a);
         a.click();
         a.remove();
-        toast('Download started');
+        toast('Opened stream in a new tab — long-press / right-click to save it.');
       } catch {
         toast('This video has no downloadable stream.');
       }
