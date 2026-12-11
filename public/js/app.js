@@ -1,8 +1,8 @@
 /* VidZe web — shell, router and app state. */
 
-import { api } from './api.js?v=5';
-import { icon, esc, initials, toast } from './ui.js?v=5';
-import { screens } from './screens.js?v=5';
+import { api } from './api.js?v=6';
+import { icon, esc, initials, toast } from './ui.js?v=6';
+import { screens } from './screens.js?v=6';
 
 const ROUTES = [
   { re: /^\/?$/, name: 'home' },
@@ -99,7 +99,12 @@ const ctx = {
 
 // ---- shell ----------------------------------------------------------------------
 
+function closeSuggestions() {
+  const b = document.getElementById('top-sug');
+  if (b) { b.style.display = 'none'; b.innerHTML = ''; }
+}
 function paintShell() {
+  const prevQ = document.getElementById('topq')?.value || '';
   const rail = document.getElementById('rail');
   const subs = (ctx.state.subscriptions || []).slice(0, 12);
   rail.innerHTML = `
@@ -129,6 +134,7 @@ function paintShell() {
   `;
   const tq = document.getElementById('topq');
   if (tq) {
+    if (prevQ) tq.value = prevQ;
     let sugBox = document.getElementById('top-sug');
     if (!sugBox) { sugBox = document.createElement('div'); sugBox.id = 'top-sug'; sugBox.className = 'top-sug'; document.body.appendChild(sugBox); }
     let sugTimer = null;
@@ -152,7 +158,9 @@ function paintShell() {
     });
     tq.addEventListener('blur', () => setTimeout(() => { sugBox.style.display = 'none'; }, 180));
     tq.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { closeSuggestions(); tq.blur(); return; }
       if (e.key !== 'Enter') return;
+      closeSuggestions();
       const v = tq.value.trim();
       if (v) {
         ctx.navigate(`/search?q=${encodeURIComponent(v)}`);
@@ -238,6 +246,8 @@ async function render(force = false) {
   }
   if (route.keys) route.keys.forEach((k, i) => params.set(k, m1(route.m, i)));
 
+  closeSuggestions();
+  if (route.name === 'search') { const tq = document.getElementById('topq'); if (tq) tq.value = params.get('q') || ''; }
   ctx.cancelled = false;
   if (cleanup) {
     try {
@@ -272,6 +282,7 @@ function m1(m, i) {
 // ---- global events ---------------------------------------------------------------
 
 document.addEventListener('click', (e) => {
+  if (!e.target.closest('#topsearch') && !e.target.closest('#top-sug')) closeSuggestions();
   const nav = e.target.closest('[data-nav]');
   if (nav && nav.dataset.nav) {
     e.preventDefault();
@@ -285,7 +296,7 @@ document.addEventListener('click', (e) => {
   }
 });
 
-window.addEventListener('hashchange', () => render());
+window.addEventListener('hashchange', () => { closeSuggestions(); render(); });
 window.addEventListener('scroll', () => {
   document.getElementById('topbar').classList.toggle('scrolled', window.scrollY > 4);
 });
