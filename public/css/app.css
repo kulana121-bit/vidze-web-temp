@@ -1101,8 +1101,10 @@ h4 {
   inset: 0;
   display: grid;
   place-items: center;
-  z-index: 2;
+  z-index: 4; /* above .player-chrome (z 3), which covers the whole stage and ate center clicks */
+  pointer-events: none;
 }
+.center-play button { pointer-events: auto; }
 
 .center-play button {
   width: 68px;
@@ -1393,9 +1395,11 @@ h4 {
 }
 
 .short video {
-  object-fit: contain;
+  object-fit: cover;
   z-index: 1;
 }
+.short .center-play, .short .player-chrome { display: none !important; }
+.short > div { background-size: cover; background-position: center; background-repeat: no-repeat; }
 
 .short-ui {
   position: absolute;
@@ -2068,10 +2072,10 @@ h4 {
   }
 
   .short video {
-    object-fit: contain;
-    max-width: 560px;
-    left: 50%;
-    transform: translateX(-50%);
+    object-fit: cover;
+    max-width: none;
+    left: 0;
+    transform: none;
   }
 }
 
