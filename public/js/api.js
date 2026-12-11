@@ -136,7 +136,9 @@ export const api = {
     const byHeight = [...new Map(vids.map((v) => [v.height, v])).values()].sort((a, b) => a.height - b.height);
     const aud = adaptive.filter((f) => String(f.type).startsWith('audio/') && f.url)
       .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-    const pick = byHeight.filter((f) => f.height <= 720).pop() || byHeight[0];
+    const conn = navigator.connection || {};
+    const cap = (conn.saveData || /2g|3g/.test(conn.effectiveType || '') || Math.min(screen.width, screen.height) < 500) ? 480 : 720;
+    const pick = byHeight.filter((f) => f.height <= cap).pop() || byHeight[0];
     let related = dedupe((d.recommendedVideos || []).map(vid).filter(Boolean));
     if (!related.length) { try { related = (await searchVideos(d.title || '')).filter((v) => v.id !== id); } catch {} }
     return {
