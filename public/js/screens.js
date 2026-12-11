@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js?v=5';
-import { VidZePlayer } from './player.js?v=5';
+import { api, mediaUrl } from './api.js?v=6';
+import { VidZePlayer } from './player.js?v=6';
 import {
   icon,
   esc,
@@ -13,6 +13,7 @@ import {
   thumbOf,
   avatarOf,
   videoCard,
+  shortCard,
   rowItem,
   channelCard,
   playlistCard,
@@ -25,7 +26,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js?v=5';
+} from './ui.js?v=6';
 
 const chips = (items, active) =>
   `<div class="chips">${items
@@ -47,61 +48,46 @@ const head = (title, sub = '') =>
 // =====================================================================================
 
 export async function home(root, params, ctx) {
-  root.innerHTML = `<div class="page">
-    ${chips(
-      [
-        { label: 'All', value: 'all' },
-        { label: 'Music', value: 'music', href: '/search?q=music' },
-        { label: 'Gaming', value: 'gaming', href: '/search?q=gaming' },
-        { label: 'News', value: 'news', href: '/search?q=news' },
-        { label: 'Learning', value: 'learning', href: '/search?q=lecture' },
-        { label: 'Live', value: 'live', href: '/search?q=live&filter=live' },
-        { label: 'Podcasts', value: 'podcasts', href: '/search?q=podcast' },
-      ],
-      'all'
-    )}
-    ${skeletonRail(4)}
-    <div class="section-head"><h2>Loading your feed…</h2></div>
-    ${skeletonCards(8)}
-  </div>`;
-
+  const CHIPS = [
+    { label: 'All', value: 'all' }, { label: 'Music', value: 'music' },
+    { label: 'Gaming', value: 'gaming' }, { label: 'News', value: 'news' },
+    { label: 'Comedy', value: 'comedy' }, { label: 'Tech', value: 'tech' },
+    { label: 'Sports', value: 'sports' }, { label: 'Learning', value: 'learning' },
+    { label: 'Movies', value: 'movies' }, { label: 'Podcasts', value: 'podcasts' },
+    { label: 'Live', value: 'live', href: '/search?q=live&filter=live' },
+  ];
+  root.innerHTML = `<div class="page">${chips(CHIPS, 'all')}
+    <div class="section-head"><h2>Loading your feed…</h2></div>${skeletonCards(12)}</div>`;
   let data;
-  try {
-    data = await api.home();
-  } catch (e) {
-    root.innerHTML = `<div class="page">${errorBox(e.message, '/')}</div>`;
-    return;
+  try { data = await api.home(); } catch (e) {
+    root.innerHTML = `<div class="page">${errorBox(e.message, '/')}</div>`; return;
   }
   if (ctx.cancelled) return;
-
+  const feed = data.feed || [];
   const shelves = data.shelves || [];
-  root.innerHTML = `<div class="page">
-    ${chips(
-      [
-        { label: 'All', value: 'all' },
-        { label: 'Music', value: 'music', href: '/search?q=music' },
-        { label: 'Gaming', value: 'gaming', href: '/search?q=gaming' },
-        { label: 'News', value: 'news', href: '/search?q=news' },
-        { label: 'Learning', value: 'learning', href: '/search?q=lecture' },
-        { label: 'Live', value: 'live', href: '/search?q=live&filter=live' },
-        { label: 'Podcasts', value: 'podcasts', href: '/search?q=podcast' },
-      ],
-      'all'
-    )}
-    ${shelves
-      .map((s, i) =>
-        shelf(s.title, s.items, {
-          grid: false,
-          more: i === 0 ? '/explore' : '',
-        })
-      )
-      .join('')}
-    ${
-      shelves.length
-        ? ''
-        : empty('offline', 'Nothing came back', 'YouTube did not answer with a feed. Check the connection and try again.', `<button class="btn btn-primary" data-retry="/">Retry</button>`)
-    }
-  </div>`;
+  let active = 'all';
+  const renderFeed = () => {
+    const items = active === 'all' ? feed
+      : feed.filter((v) => v._cat === active || (active === 'music' && v._cat === 'trending'));
+    const first = items.slice(0, 12), rest = items.slice(12);
+    const mid = shelves.filter((sh) => sh.title === 'Continue watching' || sh.title === 'Shorts' || sh.title === 'New from your subscriptions');
+    const shelfHtml = (sh) => sh.shorts
+      ? `<section class="shelf-block"><div class="section-head"><h2>Shorts</h2><a class="more" href="#/shorts" data-nav="/shorts">See all</a></div>
+         <div class="rail-scroll">${sh.items.map(shortCard).join('')}</div></section>`
+      : shelf(sh.title, sh.items);
+    root.innerHTML = `<div class="page">${chips(CHIPS, active)}
+      ${data.personalized && active === 'all' ? '<div class="section-head"><h2>For you</h2></div>' : ''}
+      ${first.length ? `<div class="grid">${first.map(videoCard).join('')}</div>` : ''}
+      ${active === 'all' ? mid.map(shelfHtml).join('') : ''}
+      ${rest.length ? `<div class="grid" style="margin-top:8px">${rest.map(videoCard).join('')}</div>` : ''}
+      ${!items.length ? empty('offline', 'Nothing came back', 'YouTube did not answer with a feed. Check the connection and try again.', '<button class="btn btn-primary" data-retry="/">Retry</button>') : ''}
+    </div>`;
+    root.querySelector('.chips')?.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-chip]'); if (!b || b.dataset.nav) return;
+      active = b.dataset.chip; renderFeed();
+    });
+  };
+  renderFeed();
 }
 
 // =====================================================================================
@@ -143,24 +129,20 @@ export async function search(root, params, ctx) {
   let filter = params.get('filter') || 'all';
 
   root.innerHTML = `<div class="page">
-    <div class="searchbar">
-      ${icon('search')}
-      <input id="q" type="search" enterkeyhint="search" placeholder="Search YouTube" value="${esc(q)}" autocomplete="off" />
-      <button class="icon-btn" data-clear aria-label="Clear">${icon('close')}</button>
-    </div>
-    <div id="sug"></div>
-    <div style="margin-top:14px">${chips(FILTERS, filter)}</div>
+    <div style="margin-top:6px">${chips(FILTERS, filter)}</div>
     <div id="results">${q ? skeletonCards(6) : ''}</div>
   </div>`;
 
-  const input = root.querySelector('#q');
-  const sug = root.querySelector('#sug');
+  // Single search bar lives in the topbar (app.js); sync it with this route.
+  const input = document.getElementById('topq');
+  if (input) input.value = q;
   const results = root.querySelector('#results');
+  let query = q;
   let token = '';
   let loading = false;
 
   const runSearch = async (reset = true) => {
-    const query = input.value.trim();
+    query = (document.getElementById('topq')?.value || query || '').trim();
     if (!query) {
       results.innerHTML = empty('search', 'Search VidZe', 'Find videos, channels, playlists and Shorts — all of it real YouTube data.');
       return;
@@ -216,65 +198,18 @@ export async function search(root, params, ctx) {
     if (!b) return;
     filter = b.dataset.chip;
     root.querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c === b));
-    ctx.setQuery({ q: input.value.trim(), filter });
+    ctx.setQuery({ q: query, filter });
     runSearch(true);
-  });
-
-  root.querySelector('[data-clear]').addEventListener('click', () => {
-    input.value = '';
-    sug.innerHTML = '';
-    results.innerHTML = '';
-    input.focus();
-  });
-
-  // suggestions, debounced
-  let sugTimer = null;
-  input.addEventListener('input', () => {
-    clearTimeout(sugTimer);
-    const v = input.value.trim();
-    if (v.length < 2) {
-      sug.innerHTML = '';
-      return;
-    }
-    sugTimer = setTimeout(async () => {
-      try {
-        const s = await api.suggest(v);
-        if (ctx.cancelled || !s.suggestions.length) return;
-        sug.innerHTML = `<div class="suggestions">${s.suggestions
-          .map(
-            (t) =>
-              `<button class="suggestion" data-sug="${esc(t)}">${icon('search')}<span>${esc(t)}</span><span class="fill">${icon('chevron')}</span></button>`
-          )
-          .join('')}</div>`;
-      } catch {}
-    }, 220);
-  });
-
-  sug.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-sug]');
-    if (!b) return;
-    input.value = b.dataset.sug;
-    sug.innerHTML = '';
-    ctx.setQuery({ q: input.value, filter });
-    runSearch(true);
-  });
-
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      sug.innerHTML = '';
-      ctx.setQuery({ q: input.value.trim(), filter });
-      runSearch(true);
-    }
   });
 
   if (q) {
     runSearch(true);
   } else {
     results.innerHTML = empty('search', 'Search VidZe', 'Find videos, channels, playlists and Shorts — all of it real YouTube data.');
-    setTimeout(() => input.focus(), 80);
+    setTimeout(() => document.getElementById('topq')?.focus(), 80);
   }
 
-  return () => clearTimeout(sugTimer);
+  return () => {};
 }
 
 // =====================================================================================
