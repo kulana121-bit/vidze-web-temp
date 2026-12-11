@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js?v=8';
-import { VidZePlayer } from './player.js?v=8';
+import { api, mediaUrl } from './api.js?v=9';
+import { VidZePlayer } from './player.js?v=9';
 import {
   icon,
   esc,
@@ -26,7 +26,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js?v=8';
+} from './ui.js?v=9';
 
 const chips = (items, active) =>
   `<div class="chips">${items
@@ -249,11 +249,13 @@ const prevStack = []; // session back-stack for Prev button
 export async function watch(root, params, ctx) {
   const id = params.get('id');
   const settings = ctx.state.settings || {};
-  root.innerHTML = `<div class="page"><div class="skeleton" style="aspect-ratio:16/9;border-radius:var(--r-xl)"></div><div class="skeleton sk-line" style="width:60%;height:20px;margin-top:16px"></div><div class="skeleton sk-line" style="width:36%"></div></div>`;
+  // Returning from mini-player: reuse cached watch data, no skeleton/refetch.
+  const miniCached = ctx._mini && ctx._mini.meta.id === id ? ctx._mini.meta.data : null;
+  if (!miniCached) root.innerHTML = `<div class="page"><div class="skeleton" style="aspect-ratio:16/9;border-radius:var(--r-xl)"></div><div class="skeleton sk-line" style="width:60%;height:20px;margin-top:16px"></div><div class="skeleton sk-line" style="width:36%"></div></div>`;
 
-  let data;
+  let data = miniCached;
   try {
-    data = await api.watch(id);
+    if (!data) data = await api.watch(id);
   } catch (e) {
     root.innerHTML = `<div class="page">${errorBox(e.message, `/watch/${id}`)}</div>`;
     return;
@@ -381,6 +383,7 @@ export async function watch(root, params, ctx) {
     root.querySelector('#stage').replaceWith(player.stage);
     player.data = v;
     player._paintPlayState();
+    if (mini.wasPlaying && player.paused) player.play(); // resume same position
   } else {
     player = new VidZePlayer(root.querySelector('#stage'), playerOpts);
     await player.load(v, { startAt, quality: settings.quality || 'auto' });
@@ -523,7 +526,8 @@ export async function watch(root, params, ctx) {
   });
 
   root.querySelector('[data-download]').addEventListener('click', async () => {
-    const best = (data.video.progressive || [])[0] || null;
+    const _lad = (data.video.progressive || []).filter((f) => f.url).slice().sort((a, b) => a.height - b.height);
+    const best = _lad.filter((f) => f.height <= 720).pop() || _lad[0] || null;
     if (!best) return toast('No downloadable stream for this video.');
     const a = document.createElement('a');
     a.href = mediaUrl(best.url);
@@ -607,13 +611,13 @@ export async function watch(root, params, ctx) {
     clearInterval(endTimer);
     // Navigating away (not to another video/shorts) keeps a floating mini-player.
     if (ctx._nextRoute !== 'watch' && ctx._nextRoute !== 'shorts' && !player.video.ended && ctx.adoptMini) {
-      ctx.adoptMini(player, { id: v.id, title: v.title, channel: chName, thumb: thumbOf({ id: v.id, thumbnails: v.thumbnails }) });
+      ctx.adoptMini(player, { id: v.id, title: v.title, channel: chName, thumb: thumbOf({ id: v.id, thumbnails: v.thumbnails }), data });
     } else player.destroy();
   };
 }
 
 async function openQualitySheet(player, data, ctx) {
-  const ladder = (data.video.progressive || data.video.video || []).slice().sort((a, b) => b.height - a.height);
+  const ladder = (data.video.progressive || data.video.video || []).filter((f) => f.url && f.height >= 144 && f.height <= 1080).slice().sort((a, b) => b.height - a.height);
   const seen = new Set();
   const items = [{ header: 'Quality' }, { label: 'Auto', value: 'auto', icon: 'sparkle', on: player.quality === 'auto' }];
   for (const f of ladder) {
@@ -622,7 +626,7 @@ async function openQualitySheet(player, data, ctx) {
     items.push({
       label: `${f.height}p${f.fps > 30 ? f.fps : ''}`,
       value: String(f.height),
-      right: `${Math.round((f.bitrate || 0) / 1000)} kbps`,
+      right: f.bitrate ? `${Math.round(f.bitrate / 1000)} kbps` : '',
       on: player.quality !== 'auto' && String(player.activeHeight) === String(f.height),
     });
   }
