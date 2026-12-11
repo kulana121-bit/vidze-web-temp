@@ -9,18 +9,36 @@ const cache = new Map();
 function cached(key, ttl, fn) {
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.val);
-  return fn().then((val) => { cache.set(key, { at: Date.now(), val }); return val; });
+  return fn().then((val) => { cache.set(key, { at: Date.now(), val }); return val; })
+    .catch((e) => { if (hit) return hit.val; throw e; }); // stale beats empty
+}
+// Invidious rate-limits bursts: cap concurrent calls at 4, queue the rest.
+let invActive = 0; const invQueue = [];
+function invSlot() {
+  return new Promise((res) => {
+    const run = () => { invActive++; res(() => { invActive--; const n = invQueue.shift(); if (n) n(); }); };
+    if (invActive < 4) run(); else invQueue.push(run);
+  });
 }
 async function inv(path) {
-  let err;
-  for (let i = 0; i < 3; i++) {
-    try {
-      const r = await fetch(INV + path);
-      if (!r.ok) throw new Error('YouTube source answered ' + r.status);
-      return await r.json();
-    } catch (e) { err = e; }
-  }
-  throw err || new Error('YouTube source unreachable');
+  const release = await invSlot();
+  try {
+    let err;
+    for (let i = 0; i < 3; i++) {
+      try {
+        const r = await fetch(INV + path);
+        if (!r.ok) throw new Error('YouTube source answered ' + r.status);
+        return await r.json();
+      } catch (e) { err = e; if (i < 2) await new Promise((r) => setTimeout(r, 600 * (i + 1))); }
+    }
+    throw err || new Error('YouTube source unreachable');
+  } finally { release(); }
+}
+// Run fn over items in batches (home used to fire ~29 calls at once).
+async function mapBatch(items, size, fn) {
+  const out = [];
+  for (let i = 0; i < items.length; i += size) out.push(...await Promise.all(items.slice(i, i + size).map(fn)));
+  return out;
 }
 const fmtDur = (s) => { s = Math.round(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
   return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
@@ -163,7 +181,7 @@ function diversify(list) { // never 3 from same channel in a row
 }
 async function shortsItems() {
   const queries = ['hindi shorts #shorts', 'funny shorts #shorts', 'dance shorts #shorts', 'music shorts #shorts', 'comedy shorts #shorts', 'viral shorts #shorts'];
-  const lists = await Promise.all(queries.map((x) => searchVideos(x, 'relevance').catch(() => [])));
+  const lists = await mapBatch(queries, 3, (x) => searchVideos(x, 'relevance').catch(() => []));
   const seen = new Set(db.seenShorts || []), aff = affinity();
   return rankVideos(dedupe(lists.flat()).filter((v) => v.durationSec > 0 && v.durationSec <= 60 && !v.live
     && !/trailer|teaser|promo|movie|film|episode|full song|lyrical|dialogue|scene|live/i.test(v.title)
@@ -186,6 +204,7 @@ const CATEGORY_FALLBACK = {
 };
 // Category chip fallback: fresh tagged items when the loaded feed has too few.
 async function categoryFeed(cat) {
+  return cached('cat:' + cat, 10 * 60e3, async () => {
   const q = CATEGORY_QUERIES[cat]; if (!q) return [];
   const opts = cat === 'podcasts' || cat === 'learning' ? { max: 3600 } : {};
   let items = cleanFeed(await searchVideos(q, 'view_count').catch(() => []), cat, opts);
@@ -194,6 +213,7 @@ async function categoryFeed(cat) {
     items = dedupe([...items, ...more]);
   }
   return items;
+  });
 }
 async function buildHome() {
   const hist = db.history || [], subs = db.subscriptions || [], likes = db.likes || [];
@@ -206,17 +226,17 @@ async function buildHome() {
   for (const [t] of [...aff.topic.entries()].filter(([, w]) => w > 1).sort((a, b) => b[1] - a[1]).slice(0, 3)) pq.push(t);
   for (const q of (db.searchHistory || []).slice(0, 3)) pq.push(q.q);
   for (const h of hist.slice(0, 4)) { if (h.channel) pq.push(h.channel); const k = keywords(h.title); if (k) pq.push(k); }
-  const personalQueries = [...new Set(pq.filter(Boolean))].slice(0, 7);
+  const personalQueries = [...new Set(pq.filter(Boolean))].slice(0, 4);
   const cats = Object.entries(CATEGORY_QUERIES);
-  const [personalLists, subLists, catLists, shorts] = await Promise.all([
-    Promise.all(personalQueries.map((q) => searchVideos(q, 'relevance').catch(() => []))),
-    Promise.all(subs.slice(0, 6).map(async (sub) => {
-      try { const d = await inv(`/api/v1/channels/${encodeURIComponent(sub.id)}/videos`);
-        return (d.videos || []).map(vid).filter(Boolean); } catch { return []; }
-    })),
-    Promise.all(cats.map(([c, q]) => searchVideos(q, 'view_count').then((l) => cleanFeed(l, c, c === 'podcasts' || c === 'learning' ? { max: 3600 } : {})).catch(() => []))),
-    shortsItems().catch(() => []),
-  ]);
+  // Sequential batches of <=4 — parallel-everything tripped Invidious limits
+  // and emptied the whole feed while single category chips still worked.
+  const personalLists = await mapBatch(personalQueries, 4, (q) => searchVideos(q, 'relevance').catch(() => []));
+  const subLists = await mapBatch(subs.slice(0, 4), 4, async (sub) => {
+    try { const d = await inv(`/api/v1/channels/${encodeURIComponent(sub.id)}/videos`);
+      return (d.videos || []).map(vid).filter(Boolean); } catch { return []; }
+  });
+  const catLists = await mapBatch(cats, 4, ([c]) => categoryFeed(c).catch(() => []));
+  const shorts = await shortsItems().catch(() => []);
   const personal = rankVideos(cleanFeed(personalLists.flat(), 'foryou'), aff);
   const subItems = rankVideos(cleanFeed(subLists.flat(), 'subs'), aff);
   const forYou = diversify(interleave([personal.slice(0, 24), subItems.slice(0, 12)])
@@ -240,6 +260,14 @@ async function buildHome() {
   if (subItems.length) shelvesOut.push({ title: 'New from your subscriptions', items: subItems.slice(0, 12) });
   if (shorts.length) shelvesOut.push({ title: 'Shorts', items: shorts, shorts: true });
   cats.forEach(([c], i) => { if (catLists[i].length) shelvesOut.push({ title: c[0].toUpperCase() + c.slice(1), items: catLists[i].slice(0, 12) }); });
+  if (!feed.length) { // partial beats empty: any shelf/category item becomes the feed
+    const pool = dedupe([...catLists.flat(), ...personalLists.flat().map((v) => ({ ...v, _cat: 'foryou' }))]);
+    feed.push(...diversify(rankVideos(cleanFeed(pool, 'trending'), aff)).slice(0, 40));
+  }
+  if (!feed.length) { // last resort: one plain search, sequential
+    const l = await searchVideos('trending india today', 'view_count').catch(() => []);
+    feed.push(...cleanFeed(l, 'trending').slice(0, 24));
+  }
   return { feed: feed.slice(0, 60), forYou: forYou.slice(0, 24), shelves: shelvesOut,
     continueWatching, shorts, personalized: !!(personalQueries.length || subs.length) };
 }
@@ -321,8 +349,11 @@ export const api = {
     const adaptive = d.adaptiveFormats || [];
     const vids = adaptive.filter((f) => String(f.type).startsWith('video/mp4') && f.url && f.qualityLabel)
       .map((f) => ({ height: parseInt(f.qualityLabel) || 0, qualityLabel: f.qualityLabel, url: f.url,
-        mime: 'video/mp4', codec: '' })).filter((f) => f.height >= 240);
-    const byHeight = [...new Map(vids.map((v) => [v.height, v])).values()].sort((a, b) => a.height - b.height);
+        bitrate: f.bitrate || 0, fps: f.fps || 0, mime: 'video/mp4', codec: '' }))
+      .filter((f) => f.height >= 144 && f.height <= 1080);
+    const bestByHeight = new Map();
+    for (const f of vids) if (!bestByHeight.has(f.height) || f.bitrate > bestByHeight.get(f.height).bitrate) bestByHeight.set(f.height, f);
+    const byHeight = [...bestByHeight.values()].sort((a, b) => a.height - b.height);
     const aud = adaptive.filter((f) => String(f.type).startsWith('audio/') && f.url)
       .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
     const conn = navigator.connection || {};
