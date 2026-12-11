@@ -117,6 +117,30 @@ async function shortsItems() {
     && (/#shorts/i.test(v.title) || v.durationSec <= 45)).slice(0, 20)
     .map((v) => ({ ...v, type: 'short' }));
 }
+const CATEGORY_QUERIES = {
+  trending: 'trending india today', music: 'new hindi song official video',
+  comedy: 'hindi comedy video', gaming: 'gaming india',
+  movies: 'movie trailer hindi official', news: 'india news today hindi',
+  tech: 'tech review hindi', sports: 'cricket highlights india',
+  learning: 'lecture hindi explained', podcasts: 'podcast hindi interview',
+};
+const CATEGORY_FALLBACK = {
+  music: 'bollywood hit songs official video', gaming: 'gaming gameplay hindi',
+  news: 'breaking news india', comedy: 'funny hindi comedy', tech: 'smartphone review hindi',
+  sports: 'india cricket match highlights', learning: 'hindi explained lecture',
+  movies: 'hindi movie trailer official', podcasts: 'hindi podcast',
+};
+// Category chip fallback: fresh tagged items when the loaded feed has too few.
+async function categoryFeed(cat) {
+  const q = CATEGORY_QUERIES[cat]; if (!q) return [];
+  const opts = cat === 'podcasts' || cat === 'learning' ? { max: 3600 } : {};
+  let items = cleanFeed(await searchVideos(q, 'view_count').catch(() => []), cat, opts);
+  if (items.length < 8 && CATEGORY_FALLBACK[cat]) {
+    const more = cleanFeed(await searchVideos(CATEGORY_FALLBACK[cat], 'relevance').catch(() => []), cat, opts);
+    items = dedupe([...items, ...more]);
+  }
+  return items;
+}
 async function buildHome() {
   const hist = db.history || [], subs = db.subscriptions || [], likes = db.likes || [];
   const watchedIds = new Set(hist.map((h) => h.id));
@@ -125,13 +149,7 @@ async function buildHome() {
   for (const h of hist.slice(0, 6)) { if (h.channel) pq.push(h.channel); const k = keywords(h.title); if (k) pq.push(k); }
   for (const l of likes.slice(0, 4)) { const k = keywords(l.title); if (k) pq.push(k); if (l.channel) pq.push(typeof l.channel === 'string' ? l.channel : l.channel.name); }
   const personalQueries = [...new Set(pq.filter(Boolean))].slice(0, 6);
-  const cats = [
-    ['trending', 'trending india today'], ['music', 'new hindi song official video'],
-    ['comedy', 'hindi comedy video'], ['gaming', 'gaming india'],
-    ['movies', 'movie trailer hindi official'], ['news', 'india news today hindi'],
-    ['tech', 'tech review hindi'], ['sports', 'cricket highlights india'],
-    ['learning', 'lecture hindi explained'], ['podcasts', 'podcast hindi interview'],
-  ];
+  const cats = Object.entries(CATEGORY_QUERIES);
   const [personalLists, subLists, catLists, shorts] = await Promise.all([
     Promise.all(personalQueries.map((q) => searchVideos(q, 'relevance').catch(() => []))),
     Promise.all(subs.slice(0, 6).map(async (sub) => {
@@ -173,6 +191,7 @@ export const api = {
   state: async () => structuredClone({ settings: db.settings, history: db.history.slice(0, 200),
     subscriptions: db.subscriptions, playlists: db.playlists, saved: db.saved,
     likes: db.likes, notifications: db.notifications.slice(0, 50) }),
+  categoryFeed,
   home: () => cached('home:' + (db.history[0]?.id || '') + ':' + db.subscriptions.map((x) => x.id).join(',') + ':' + db.likes.length, 10 * 60e3, buildHome),
   explore: () => cached('explore', 10 * 60e3, () => shelves([
     ['Music', 'music video official'], ['Gaming', 'gaming'],
