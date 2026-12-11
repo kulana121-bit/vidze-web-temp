@@ -2216,3 +2216,8 @@ h4 {
 .end-card { text-align: center; color: #fff; max-width: 320px; padding: 16px; display: grid; gap: 10px; justify-items: center; }
 .end-card img { width: 240px; aspect-ratio: 16/9; object-fit: cover; border-radius: var(--r-lg); }
 .end-card b { font-size: 14px; line-height: 1.35; }
+.card-hide { position: absolute; top: 8px; right: 8px; z-index: 3; width: 30px; height: 30px; border-radius: 999px;
+  display: grid; place-items: center; background: rgba(0,0,0,.55); color: #fff; opacity: 0; transition: opacity 150ms; }
+.card-hide svg { width: 15px; height: 15px; }
+.card:hover .card-hide, .card-hide:focus-visible { opacity: 1; }
+@media (hover: none) { .card-hide { opacity: .85; } }
