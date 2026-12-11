@@ -1,8 +1,8 @@
 /* VidZe web — shell, router and app state. */
 
-import { api } from './api.js?v=8';
-import { icon, esc, initials, toast } from './ui.js?v=8';
-import { screens } from './screens.js?v=8';
+import { api } from './api.js?v=9';
+import { icon, esc, initials, toast } from './ui.js?v=9';
+import { screens } from './screens.js?v=9';
 
 const ROUTES = [
   { re: /^\/?$/, name: 'home' },
@@ -99,7 +99,7 @@ const ctx = {
   // so playback (video + companion audio) never interrupts.
   adoptMini(player, meta) {
     if (ctx._mini && ctx._mini.player !== player) ctx.closeMini();
-    ctx._mini = { player, meta };
+    ctx._mini = { player, meta, wasPlaying: !player.paused };
     player._miniMode = true;
     paintMiniPlayer();
   },
@@ -107,6 +107,7 @@ const ctx = {
     if (!ctx._mini) return null;
     if (ctx._mini.meta.id !== id) { ctx.closeMini(); return null; }
     const m = ctx._mini; ctx._mini = null;
+    m.wasPlaying = !m.player.paused;
     m.player._miniMode = false;
     const el = document.getElementById('mini');
     el.classList.remove('show', 'playing-mini');
@@ -369,8 +370,10 @@ window.addEventListener('scroll', () => {
   }
 }, { passive: true });
 document.addEventListener('pointermove', (e) => {
-  if (document.body.classList.contains('route-watch') && e.clientY < 72)
-    document.body.classList.add('nav-reveal');
+  if (!document.body.classList.contains('route-watch')) return;
+  if (e.clientY < 72 || e.clientX < 24) document.body.classList.add('nav-reveal'); // top / left edge
+  else if (e.clientX > 300 && e.clientY > 120 && document.body.classList.contains('player-playing'))
+    document.body.classList.remove('nav-reveal');
 }, { passive: true });
 
 window.addEventListener('resize', () => {
