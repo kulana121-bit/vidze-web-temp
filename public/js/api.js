@@ -188,10 +188,11 @@ export const api = {
       items, token: '' };
   },
   shorts: async (q = '') => {
-    const queries = q ? [q + ' #shorts'] : ['hindi #shorts', 'funny #shorts', 'dance #shorts', 'music #shorts'];
+    const queries = q ? [q + ' #shorts'] : ['hindi shorts #shorts', 'funny shorts #shorts', 'dance shorts #shorts', 'music shorts #shorts', 'comedy shorts #shorts', 'viral shorts #shorts'];
     const lists = await Promise.all(queries.map((x) => searchVideos(x, 'relevance').catch(() => [])));
-    const items = dedupe(lists.flat());
-    return { items: items.filter((v) => v.durationSec > 0 && v.durationSec <= 90).slice(0, 20) };
+    const items = dedupe(lists.flat()).filter((v) => v.durationSec > 0 && v.durationSec <= 60
+      && !/trailer|teaser|promo|movie|film|episode|full song|lyrical/i.test(v.title));
+    return { items: items.slice(0, 20) };
   },
   subsFeed: async () => {
     const out = [];
