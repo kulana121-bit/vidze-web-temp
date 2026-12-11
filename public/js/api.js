@@ -1,9 +1,14 @@
 /* VidZe web — GitHub Pages edition.
    Pages cannot run server/, so this adapter talks browser-direct to a public
-   Invidious instance (CORS-open) and keeps state in localStorage, returning
-   exactly the shapes server/index.js returns. Original server kept in repo. */
+   Invidious instance (CORS-open), falling back to Piped instances when
+   Invidious fails/times out/returns nothing usable, and keeps state in
+   localStorage, returning exactly the shapes server/index.js returns.
+   Original server kept in repo. */
 
 const INV = 'https://yt.chocolatemoo53.com';
+// Piped fallbacks (verified 2026-12-11, CORS *). /streams sometimes 500s
+// (bot-block) on both — then Invidious is tried again / error surfaces.
+const PIPED = ['https://pipedapi.ducks.party', 'https://api.piped.private.coffee'];
 const jsonCache = new Map();
 const cache = new Map();
 function cached(key, ttl, fn) {
@@ -12,27 +17,73 @@ function cached(key, ttl, fn) {
   return fn().then((val) => { cache.set(key, { at: Date.now(), val }); return val; })
     .catch((e) => { if (hit) return hit.val; throw e; }); // stale beats empty
 }
-// Invidious rate-limits bursts: cap concurrent calls at 4, queue the rest.
-let invActive = 0; const invQueue = [];
-function invSlot() {
-  return new Promise((res) => {
-    const run = () => { invActive++; res(() => { invActive--; const n = invQueue.shift(); if (n) n(); }); };
-    if (invActive < 4) run(); else invQueue.push(run);
+// Both backends rate-limit bursts: cap concurrent calls at 4 each, queue rest.
+function makeSlot(cap) {
+  let active = 0; const queue = [];
+  return () => new Promise((res) => {
+    const run = () => { active++; res(() => { active--; const n = queue.shift(); if (n) n(); }); };
+    if (active < cap) run(); else queue.push(run);
   });
 }
-async function inv(path) {
-  const release = await invSlot();
+const invSlot = makeSlot(4), pipedSlot = makeSlot(4);
+async function fetchJson(url, timeout) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), timeout);
   try {
-    let err;
-    for (let i = 0; i < 3; i++) {
-      try {
-        const r = await fetch(INV + path);
-        if (!r.ok) throw new Error('YouTube source answered ' + r.status);
-        return await r.json();
-      } catch (e) { err = e; if (i < 2) await new Promise((r) => setTimeout(r, 600 * (i + 1))); }
-    }
-    throw err || new Error('YouTube source unreachable');
-  } finally { release(); }
+    const r = await fetch(url, { signal: ac.signal });
+    if (!r.ok) throw new Error('YouTube source answered ' + r.status);
+    return await r.json();
+  } catch (e) {
+    if (ac.signal.aborted) throw new Error('YouTube source timed out');
+    throw e;
+  } finally { clearTimeout(t); }
+}
+// Single attempt with a short timeout — the Piped fallback is the retry now
+// (the old 3x retry with no timeout could hang the whole feed on a dead host).
+async function inv(path, timeout = 10000) {
+  const release = await invSlot();
+  try { return await fetchJson(INV + path, timeout); } finally { release(); }
+}
+// Try Piped instances in turn (last working one first, remembered ~5 min);
+// an unusable payload (e.g. empty relatedStreams) also moves to the next.
+let pipedPref = { base: '', until: 0 };
+async function piped(path, { timeout = 10000, usable = null } = {}) {
+  const bases = pipedPref.base && Date.now() < pipedPref.until
+    ? [pipedPref.base, ...PIPED.filter((b) => b !== pipedPref.base)] : PIPED;
+  let lastErr, unusable;
+  for (const base of bases) {
+    const release = await pipedSlot();
+    try {
+      const d = await fetchJson(base + path, timeout);
+      if (!usable || usable(d)) { pipedPref = { base, until: Date.now() + 5 * 60e3 }; return d; }
+      if (unusable === undefined) unusable = d;
+    } catch (e) { lastErr = e; } finally { release(); }
+  }
+  if (unusable !== undefined) return unusable;
+  throw lastErr || new Error('YouTube source unreachable');
+}
+// Invidious first, Piped on failure/timeout/unusable result. Whichever
+// backend last worked is preferred for ~5 min (per group, so a search-side
+// flip never hides a working Invidious stream endpoint, and vice versa),
+// then Invidious is re-probed. An unusable-but-real result from either side
+// beats throwing when the other side fails outright.
+const backendPref = {};
+async function backendCall(group, invFn, pipedFn, usable = () => true) {
+  const pref = backendPref[group];
+  const order = pref && pref.name === 'piped' && Date.now() < pref.until
+    ? ['piped', 'inv'] : ['inv', 'piped'];
+  let lastErr, unusable;
+  for (const name of order) {
+    try {
+      const val = await (name === 'inv' ? invFn() : pipedFn());
+      let ok = false;
+      try { ok = !!usable(val); } catch { ok = false; }
+      if (ok) { backendPref[group] = { name, until: Date.now() + 5 * 60e3 }; return val; }
+      if (unusable === undefined) unusable = val;
+    } catch (e) { lastErr = e; }
+  }
+  if (unusable !== undefined) return unusable;
+  throw lastErr || new Error('YouTube source unreachable');
 }
 // Run fn over items in batches (home used to fire ~29 calls at once).
 async function mapBatch(items, size, fn) {
@@ -61,11 +112,59 @@ function vid(v) {
     live: !!v.liveNow, description: v.description || '', count: '', subs: '', videos: '' };
 }
 const dedupe = (list) => { const s = new Set(); return list.filter((x) => x && x.id && !s.has(x.id) && s.add(x.id)); };
+// ---- Piped mapping (same shapes as vid() above) ----
+// Piped urls are paths: /watch?v=ID, /channel/UC…, /playlist?list=ID.
+const pId = (url, key) => {
+  const m = String(url || '').match(new RegExp('[?&]' + key + '=([^&]+)'));
+  return m ? decodeURIComponent(m[1]) : '';
+};
+const pChannelId = (url) => String(url || '').replace(/^\/channel\//, '').split(/[/?#]/)[0];
+function pVid(v) {
+  if (!v) return null;
+  const id = pId(v.url, 'v');
+  if (!id) return null;
+  const dur = Number(v.duration) || 0;
+  const upMs = Number(v.uploaded) || 0;
+  return { type: 'video', id, title: v.title || '',
+    channel: { id: pChannelId(v.uploaderUrl), name: v.uploaderName || '', handle: '' },
+    thumb: thumb(id), duration: dur > 0 ? fmtDur(dur) : '', durationSec: Math.max(0, dur),
+    views: fmtViews(v.views), viewsNum: Number(v.views) || 0,
+    published: (upMs > 0 ? relDate(upMs / 1000) : '') || (v.uploadedDate && v.uploadedDate !== 'None' ? v.uploadedDate : ''),
+    publishedTs: upMs > 0 ? upMs / 1000 : 0, badges: [],
+    live: dur < 0, description: v.shortDescription && v.shortDescription !== 'None' ? v.shortDescription : '',
+    count: '', subs: '', videos: '' };
+}
+const pItems = (d) => dedupe(((d && d.items) || []).map(pVid).filter(Boolean));
 async function searchVideos(q, sort = 'relevance') {
-  return cached('sv:' + sort + ':' + q, 5 * 60e3, async () => {
-    const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=video&sort_by=${sort}&region=IN&hl=en`);
-    return dedupe((Array.isArray(d) ? d : []).map(vid).filter(Boolean));
-  });
+  return cached('sv:' + sort + ':' + q, 5 * 60e3, () => backendCall('data',
+    async () => {
+      const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=video&sort_by=${sort}&region=IN&hl=en`);
+      return dedupe((Array.isArray(d) ? d : []).map(vid).filter(Boolean));
+    },
+    async () => {
+      // Piped search has no sort param — sort client-side like api.search does.
+      const items = pItems(await piped(`/search?q=${encodeURIComponent(q)}&filter=videos`,
+        { usable: (d) => pItems(d).length > 0 }));
+      if (sort === 'view_count') items.sort((a, b) => (b.viewsNum || 0) - (a.viewsNum || 0));
+      if (sort === 'upload_date') items.sort((a, b) => (b.publishedTs || 0) - (a.publishedTs || 0));
+      return items;
+    },
+    (list) => list.length > 0));
+}
+// A channel's latest videos, whichever backend answers (home subs shelf,
+// watch related, channel page, subs feed all share this).
+async function channelVideos(id) {
+  return backendCall('data',
+    async () => {
+      const d = await inv(`/api/v1/channels/${encodeURIComponent(id)}/videos`);
+      return dedupe((d.videos || []).map(vid).filter(Boolean));
+    },
+    async () => {
+      const d = await piped('/channel/' + encodeURIComponent(id),
+        { usable: (x) => ((x && x.relatedStreams) || []).length > 0 });
+      return dedupe(((d && d.relatedStreams) || []).map(pVid).filter(Boolean));
+    },
+    (list) => list.length > 0);
 }
 async function shelfOf(title, q) {
   try { return { title, items: (await searchVideos(q, 'view_count')).slice(0, 12) }; }
@@ -231,10 +330,7 @@ async function buildHome() {
   // Sequential batches of <=4 — parallel-everything tripped Invidious limits
   // and emptied the whole feed while single category chips still worked.
   const personalLists = await mapBatch(personalQueries, 4, (q) => searchVideos(q, 'relevance').catch(() => []));
-  const subLists = await mapBatch(subs.slice(0, 4), 4, async (sub) => {
-    try { const d = await inv(`/api/v1/channels/${encodeURIComponent(sub.id)}/videos`);
-      return (d.videos || []).map(vid).filter(Boolean); } catch { return []; }
-  });
+  const subLists = await mapBatch(subs.slice(0, 4), 4, (sub) => channelVideos(sub.id).catch(() => []));
   const catLists = await mapBatch(cats, 4, ([c]) => categoryFeed(c).catch(() => []));
   const shorts = await shortsItems().catch(() => []);
   const personal = rankVideos(cleanFeed(personalLists.flat(), 'foryou'), aff);
@@ -284,6 +380,93 @@ function parseChapters(desc) {
   }
   return out.length >= 3 && out[0].t <= 10 ? out : [];
 }
+// ---- watch cores: { video, relatedBase } from either backend, then one
+// shared assembly (related enrichment + local state) so shapes stay identical.
+const qualityCap = () => {
+  const conn = (typeof navigator !== 'undefined' && navigator.connection) || {};
+  const minDim = typeof screen !== 'undefined' ? Math.min(screen.width, screen.height) : 9999;
+  return (conn.saveData || /2g|3g/.test(conn.effectiveType || '') || minDim < 500) ? 480 : 720;
+};
+const ladderOf = (fmts) => { // best bitrate per height, ascending, 144–1080
+  const best = new Map();
+  for (const f of fmts) if (f.height >= 144 && f.height <= 1080
+    && (!best.has(f.height) || f.bitrate > best.get(f.height).bitrate)) best.set(f.height, f);
+  return [...best.values()].sort((a, b) => a.height - b.height);
+};
+const pickHeight = (ladder) => (ladder.filter((f) => f.height <= qualityCap()).pop() || ladder[0] || {}).height || 0;
+async function invWatchCore(id) {
+  const d = await inv('/api/v1/videos/' + encodeURIComponent(id), 12000);
+  const adaptive = d.adaptiveFormats || [];
+  const byHeight = ladderOf(adaptive.filter((f) => String(f.type).startsWith('video/mp4') && f.url && f.qualityLabel)
+    .map((f) => ({ height: parseInt(f.qualityLabel) || 0, qualityLabel: f.qualityLabel, url: f.url,
+      bitrate: f.bitrate || 0, fps: f.fps || 0, mime: 'video/mp4', codec: '' })));
+  const aud = adaptive.filter((f) => String(f.type).startsWith('audio/') && f.url)
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+  return {
+    video: { id: d.videoId, title: d.title || '', description: d.description || stripHtml(d.descriptionHtml),
+      lengthSeconds: d.lengthSeconds || 0, views: d.viewCount || 0, author: d.author || '',
+      channelId: d.authorId || '', keywords: d.keywords || [], live: !!d.liveNow,
+      category: d.genre || '', publishDate: relDate(d.published) || d.publishedText || '',
+      thumbnails: [thumb(d.videoId)], captions: (d.captions || []).map((c) => ({
+        lang: c.languageCode || '', name: c.label || '', auto: /auto/i.test(c.label || ''),
+        url: c.url ? INV + c.url : '' })),
+      codecFamily: '', client: 'invidious', hls: d.hlsUrl || '',
+      progressive: byHeight, video: byHeight, activeHeight: pickHeight(byHeight),
+      chapters: parseChapters(d.description || stripHtml(d.descriptionHtml)),
+      audio: aud ? { url: aud.url } : null },
+    relatedBase: dedupe((d.recommendedVideos || []).map(vid).filter(Boolean)),
+  };
+}
+async function pipedWatchCore(id) {
+  const d = await piped('/streams/' + encodeURIComponent(id), { timeout: 12000,
+    usable: (x) => !!x && (((x.videoStreams || []).some((f) => f.url)) || !!x.hls) });
+  const desc = stripHtml(d.description || '');
+  const fmt = (f, fallbackHeight) => ({ height: Number(f.height) || parseInt(f.quality) || fallbackHeight,
+    qualityLabel: (Number(f.height) || parseInt(f.quality) || fallbackHeight) + 'p', url: f.url,
+    bitrate: Number(f.bitrate) || 0, fps: Number(f.fps) || 0, mime: 'video/mp4', codec: '' });
+  const mp4 = (d.videoStreams || []).filter((f) => f.url && String(f.mimeType || '').startsWith('video/mp4'));
+  const adaptive = ladderOf(mp4.filter((f) => f.videoOnly).map((f) => fmt(f, 0)));
+  // Muxed (picture+sound) streams — often just 360p, sometimes height-less
+  // (LBRY): those become the progressive ladder when no separate audio
+  // exists, so the player must NOT start a companion audio element for them.
+  const muxed = ladderOf(mp4.filter((f) => !f.videoOnly).map((f) => fmt(f, 360)));
+  const aud = (d.audioStreams || []).filter((f) => f.url)
+    .sort((a, b) => ((String(b.mimeType).startsWith('audio/mp4') ? 1 : 0) - (String(a.mimeType).startsWith('audio/mp4') ? 1 : 0))
+      || ((Number(b.bitrate) || 0) - (Number(a.bitrate) || 0)))[0];
+  const progressive = aud ? (adaptive.length ? adaptive : muxed) : (muxed.length ? muxed : adaptive);
+  const chapters = (d.chapters || []).map((c) => ({ t: Number(c.start) || 0, label: String(c.title || '').slice(0, 80) }))
+    .filter((c) => c.label);
+  return {
+    video: { id, title: d.title || '', description: desc,
+      lengthSeconds: Math.max(0, Number(d.duration) || 0), views: Number(d.views) || 0, author: d.uploader || '',
+      channelId: pChannelId(d.uploaderUrl), keywords: d.tags || [], live: !!d.livestream,
+      category: d.category || '',
+      publishDate: relDate(Number(d.uploaded) > 0 ? Number(d.uploaded) / 1000 : d.uploadDate) || '',
+      thumbnails: [thumb(id)], captions: (d.subtitles || []).map((c) => ({
+        lang: c.code || '', name: c.name || '', auto: !!c.autoGenerated, url: c.url || '' })),
+      codecFamily: '', client: 'piped', hls: d.hls || '',
+      progressive, video: adaptive, activeHeight: pickHeight(progressive),
+      chapters: chapters.length >= 3 ? chapters : parseChapters(desc),
+      audio: aud ? { url: aud.url } : null },
+    relatedBase: dedupe((d.relatedStreams || []).map(pVid).filter(Boolean)),
+  };
+}
+async function assembleWatch(id, { video, relatedBase }) {
+  const [sameCh, topic] = await Promise.all([
+    video.channelId ? channelVideos(video.channelId).catch(() => []) : Promise.resolve([]),
+    searchVideos(keywords(video.title || '') || video.title || '').catch(() => []),
+  ]);
+  const related = diversify(rankVideos(dedupe([...relatedBase, ...sameCh.slice(0, 8), ...topic.slice(0, 8)])
+    .filter((v) => v.id !== id && !SPAM.test(v.title)), affinity())).slice(0, 24);
+  return {
+    video, related, comments: { token: '1', count: '' },
+    subscribed: db.subscriptions.some((s) => s.id === video.channelId),
+    liked: db.likes.some((s) => s.id === id), disliked: db.dislikes.some((s) => s.id === id),
+    bell: db.bell[video.channelId] || 'all',
+    saved: db.saved.some((s) => s.id === id),
+    position: (db.history.find((h) => h.id === id) || {}).position || 0,
+  };
+}
 export const api = {
   health: async () => ({ ok: true, visitor: true, search: true, proxy: false, version: 1 }),
   state: async () => structuredClone({ settings: db.settings, history: db.history.slice(0, 200),
@@ -297,7 +480,16 @@ export const api = {
     ['Sports', 'cricket highlights'], ['Learning', 'lecture hindi'],
     ['Podcasts', 'podcast hindi'], ['Science', 'science explained'],
   ])),
-  trending: async () => ({ shelves: [await shelfOf('Trending', 'trending india')] }),
+  trending: async () => {
+    const shelf = await shelfOf('Trending', 'trending india');
+    if (!shelf.items.length) { // both search backends empty — Piped trending shelf
+      try {
+        const d = await piped('/trending?region=IN', { usable: (x) => Array.isArray(x) && x.length > 0 });
+        shelf.items = dedupe((Array.isArray(d) ? d : []).map(pVid).filter(Boolean)).slice(0, 12);
+      } catch {}
+    }
+    return { shelves: [shelf] };
+  },
   search: async (q, filter = 'all') => {
     if (q && filter === 'all') {
       db.searchHistory = [{ q, at: Date.now() }, ...(db.searchHistory || []).filter((x) => x.q.toLowerCase() !== q.toLowerCase())].slice(0, 30);
@@ -305,23 +497,56 @@ export const api = {
     }
     const sort = filter === 'views' ? 'view_count' : filter === 'newest' ? 'upload_date' : 'relevance';
     if (filter === 'channels') {
-      const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=channel&region=IN`);
-      return { query: q, filter, token: '', shorts: [], items: dedupe((Array.isArray(d) ? d : []).map((c) => ({
-        type: 'channel', id: c.authorId, title: c.author || '',
-        channel: { id: c.authorId, name: c.author || '', handle: '' },
-        thumb: lastThumb(c.authorThumbnails), duration: '', durationSec: 0,
-        views: '', published: '', badges: [], live: false, description: c.description || '',
-        count: '', subs: c.subCount ? Number(c.subCount).toLocaleString('en-IN') + ' subscribers' : '',
-        videos: c.videoCount ? c.videoCount + ' videos' : '' }))) };
+      const items = await backendCall('data',
+        async () => {
+          const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=channel&region=IN`);
+          return dedupe((Array.isArray(d) ? d : []).map((c) => ({
+            type: 'channel', id: c.authorId, title: c.author || '',
+            channel: { id: c.authorId, name: c.author || '', handle: '' },
+            thumb: lastThumb(c.authorThumbnails), duration: '', durationSec: 0,
+            views: '', published: '', badges: [], live: false, description: c.description || '',
+            count: '', subs: c.subCount ? Number(c.subCount).toLocaleString('en-IN') + ' subscribers' : '',
+            videos: c.videoCount ? c.videoCount + ' videos' : '' })));
+        },
+        async () => {
+          const d = await piped(`/search?q=${encodeURIComponent(q)}&filter=channels`,
+            { usable: (x) => ((x && x.items) || []).length > 0 });
+          return dedupe(((d && d.items) || []).map((c) => {
+            const cid = pChannelId(c.url);
+            return { type: 'channel', id: cid, title: c.name || '',
+              channel: { id: cid, name: c.name || '', handle: '' },
+              thumb: c.thumbnail || '', duration: '', durationSec: 0,
+              views: '', published: '', badges: [], live: false, description: c.description || '',
+              count: '', subs: c.subscribers > 0 ? Number(c.subscribers).toLocaleString('en-IN') + ' subscribers' : '',
+              videos: c.videos > 0 ? c.videos + ' videos' : '' };
+          }));
+        },
+        (list) => list.length > 0);
+      return { query: q, filter, token: '', shorts: [], items };
     }
     if (filter === 'playlists') {
-      const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=playlist&region=IN`);
-      return { query: q, filter, token: '', shorts: [], items: dedupe((Array.isArray(d) ? d : []).map((p) => ({
-        type: 'playlist', id: p.playlistId, title: p.title || '',
-        channel: { id: p.authorId || '', name: p.author || '', handle: '' },
-        thumb: p.playlistThumbnail || '', duration: '', durationSec: 0, views: '', published: '',
-        badges: [], live: false, description: '', count: p.videoCount ? p.videoCount + ' videos' : '',
-        subs: '', videos: '' }))) };
+      const items = await backendCall('data',
+        async () => {
+          const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=playlist&region=IN`);
+          return dedupe((Array.isArray(d) ? d : []).map((p) => ({
+            type: 'playlist', id: p.playlistId, title: p.title || '',
+            channel: { id: p.authorId || '', name: p.author || '', handle: '' },
+            thumb: p.playlistThumbnail || '', duration: '', durationSec: 0, views: '', published: '',
+            badges: [], live: false, description: '', count: p.videoCount ? p.videoCount + ' videos' : '',
+            subs: '', videos: '' })));
+        },
+        async () => {
+          const d = await piped(`/search?q=${encodeURIComponent(q)}&filter=playlists`,
+            { usable: (x) => ((x && x.items) || []).length > 0 });
+          return dedupe(((d && d.items) || []).map((p) => ({
+            type: 'playlist', id: pId(p.url, 'list'), title: p.name || '',
+            channel: { id: pChannelId(p.uploaderUrl), name: p.uploaderName || '', handle: '' },
+            thumb: p.thumbnail || '', duration: '', durationSec: 0, views: '', published: '',
+            badges: [], live: false, description: '', count: p.videos > 0 ? p.videos + ' videos' : '',
+            subs: '', videos: '' })));
+        },
+        (list) => list.length > 0);
+      return { query: q, filter, token: '', shorts: [], items };
     }
     let items = await searchVideos(filter === 'live' ? q + ' live' : q, sort);
     if (filter === 'live') items = items.filter((v) => v.live);
@@ -340,103 +565,123 @@ export const api = {
     const own = (db.searchHistory || []).map((x) => x.q)
       .filter((x) => x.toLowerCase().includes(q.toLowerCase()) && x.toLowerCase() !== q.toLowerCase());
     try {
-      const d = await inv(`/api/v1/search/suggestions?q=${encodeURIComponent(q)}`);
-      return { suggestions: [...new Set([...own, ...(d.suggestions || [])])].slice(0, 8) };
+      const remote = await backendCall('data',
+        async () => (await inv(`/api/v1/search/suggestions?q=${encodeURIComponent(q)}`, 6000)).suggestions || [],
+        async () => {
+          const d = await piped(`/suggestions?query=${encodeURIComponent(q)}`,
+            { timeout: 6000, usable: (x) => Array.isArray(x) && x.length > 0 });
+          return Array.isArray(d) ? d.filter((s) => typeof s === 'string') : [];
+        },
+        (list) => list.length > 0);
+      return { suggestions: [...new Set([...own, ...remote])].slice(0, 8) };
     } catch { return { suggestions: own.slice(0, 8) }; }
   },
   watch: async (id) => {
-    const d = await inv('/api/v1/videos/' + encodeURIComponent(id));
-    const adaptive = d.adaptiveFormats || [];
-    const vids = adaptive.filter((f) => String(f.type).startsWith('video/mp4') && f.url && f.qualityLabel)
-      .map((f) => ({ height: parseInt(f.qualityLabel) || 0, qualityLabel: f.qualityLabel, url: f.url,
-        bitrate: f.bitrate || 0, fps: f.fps || 0, mime: 'video/mp4', codec: '' }))
-      .filter((f) => f.height >= 144 && f.height <= 1080);
-    const bestByHeight = new Map();
-    for (const f of vids) if (!bestByHeight.has(f.height) || f.bitrate > bestByHeight.get(f.height).bitrate) bestByHeight.set(f.height, f);
-    const byHeight = [...bestByHeight.values()].sort((a, b) => a.height - b.height);
-    const aud = adaptive.filter((f) => String(f.type).startsWith('audio/') && f.url)
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-    const conn = navigator.connection || {};
-    const cap = (conn.saveData || /2g|3g/.test(conn.effectiveType || '') || Math.min(screen.width, screen.height) < 500) ? 480 : 720;
-    const pick = byHeight.filter((f) => f.height <= cap).pop() || byHeight[0];
-    let related = dedupe((d.recommendedVideos || []).map(vid).filter(Boolean));
-    const [sameCh, topic] = await Promise.all([
-      d.authorId ? inv(`/api/v1/channels/${encodeURIComponent(d.authorId)}/videos`)
-        .then((x) => (x.videos || []).map(vid).filter(Boolean)).catch(() => []) : Promise.resolve([]),
-      searchVideos(keywords(d.title || '') || d.title || '').catch(() => []),
-    ]);
-    const aff = affinity();
-    related = diversify(rankVideos(dedupe([...related, ...sameCh.slice(0, 8), ...topic.slice(0, 8)])
-      .filter((v) => v.id !== id && !SPAM.test(v.title)), aff)).slice(0, 24);
-    return {
-      video: { id: d.videoId, title: d.title || '', description: d.description || stripHtml(d.descriptionHtml),
-        lengthSeconds: d.lengthSeconds || 0, views: d.viewCount || 0, author: d.author || '',
-        channelId: d.authorId || '', keywords: d.keywords || [], live: !!d.liveNow,
-        category: d.genre || '', publishDate: relDate(d.published) || d.publishedText || '',
-        thumbnails: [thumb(d.videoId)], captions: (d.captions || []).map((c) => ({
-          lang: c.languageCode || '', name: c.label || '', auto: /auto/i.test(c.label || ''),
-          url: c.url ? INV + c.url : '' })),
-        codecFamily: '', client: 'invidious', hls: d.hlsUrl || '',
-        progressive: byHeight.length ? byHeight : (pick ? [pick] : []), video: byHeight, activeHeight: pick ? pick.height : 0,
-        chapters: parseChapters(d.description || stripHtml(d.descriptionHtml)),
-        audio: aud ? { url: aud.url } : null },
-      related, comments: { token: '1', count: '' },
-      subscribed: db.subscriptions.some((s) => s.id === d.authorId),
-      liked: db.likes.some((s) => s.id === id), disliked: db.dislikes.some((s) => s.id === id),
-      bell: db.bell[d.authorId] || 'all',
-      saved: db.saved.some((s) => s.id === id),
-      position: (db.history.find((h) => h.id === id) || {}).position || 0,
-    };
+    const core = await backendCall('streams',
+      () => invWatchCore(id), () => pipedWatchCore(id),
+      (c) => c.video.progressive.length > 0 || !!c.video.hls);
+    return assembleWatch(id, core);
   },
   comments: async (id, _token, sort = 'top') => {
-    const d = await inv('/api/v1/comments/' + encodeURIComponent(id) + '?sort_by=' + (sort === 'new' ? 'new' : 'top'));
-    return { token: '', comments: (d.comments || []).map((c) => ({ id: c.commentId,
-      author: c.author || '', authorId: c.authorId || '',
-      authorThumb: lastThumb(c.authorThumbnails), text: c.content || '',
-      likes: c.likeCount ? Number(c.likeCount).toLocaleString('en-IN') : '', published: relDate(c.published) || c.publishedText || '' })) };
+    const comments = await backendCall('data',
+      async () => {
+        const d = await inv('/api/v1/comments/' + encodeURIComponent(id) + '?sort_by=' + (sort === 'new' ? 'new' : 'top'));
+        return (d.comments || []).map((c) => ({ id: c.commentId,
+          author: c.author || '', authorId: c.authorId || '',
+          authorThumb: lastThumb(c.authorThumbnails), text: c.content || '',
+          likes: c.likeCount ? Number(c.likeCount).toLocaleString('en-IN') : '', published: relDate(c.published) || c.publishedText || '' }));
+      },
+      async () => {
+        const d = await piped('/comments/' + encodeURIComponent(id),
+          { usable: (x) => ((x && x.comments) || []).length > 0 });
+        return ((d && d.comments) || []).map((c) => ({ id: c.commentId,
+          author: c.author || '', authorId: pChannelId(c.commentorUrl),
+          authorThumb: c.thumbnail || '', text: c.commentText || '',
+          likes: c.likeCount ? Number(c.likeCount).toLocaleString('en-IN') : '', published: c.commentedTime || '' }));
+      },
+      (list) => list.length > 0);
+    return { token: '', comments };
   },
-  channel: async (id, tab = 'home') => {
-    const c = await inv('/api/v1/channels/' + encodeURIComponent(id));
-    let items = dedupe((c.latestVideos || []).map(vid).filter(Boolean));
-    if (tab === 'videos' || tab === 'shorts' || !items.length) {
-      try { const d = await inv(`/api/v1/channels/${encodeURIComponent(id)}/videos`);
-        items = dedupe((d.videos || []).map(vid).filter(Boolean)); } catch {}
-    }
-    let playlists = [];
-    if (tab === 'playlists') {
-      try { const d = await inv(`/api/v1/channels/${encodeURIComponent(id)}/playlists`);
-        playlists = dedupe((d.playlists || []).map((p) => ({ type: 'playlist', id: p.playlistId,
-          title: p.title || '', channel: { id, name: c.author || '', handle: '' },
-          thumb: p.playlistThumbnail || '', duration: '', durationSec: 0, views: '', published: '',
-          badges: [], live: false, description: '',
-          count: p.videoCount ? p.videoCount + ' videos' : '', subs: '', videos: '' }))); } catch {}
-    }
-    return { channel: { id: c.authorId, title: c.author || '', handle: '',
-      avatar: lastThumb(c.authorThumbnails), banner: lastThumb(c.authorBanners),
-      subs: c.subCount ? Number(c.subCount).toLocaleString('en-IN') + ' subscribers' : '',
-      videos: c.totalViews ? '' : '', joined: '', country: c.authorVerified ? '' : '',
-      description: c.description || '' },
-      items: tab === 'playlists' ? playlists : items,
-      shorts: items.filter((v) => v.durationSec > 0 && v.durationSec <= 60),
-      shelves: [], token: '', subscribed: db.subscriptions.some((s) => s.id === id) };
-  },
+  channel: async (id, tab = 'home') => backendCall('data',
+    async () => {
+      const c = await inv('/api/v1/channels/' + encodeURIComponent(id));
+      let items = dedupe((c.latestVideos || []).map(vid).filter(Boolean));
+      if (tab === 'videos' || tab === 'shorts' || !items.length) {
+        try { const d = await inv(`/api/v1/channels/${encodeURIComponent(id)}/videos`);
+          items = dedupe((d.videos || []).map(vid).filter(Boolean)); } catch {}
+      }
+      let playlists = [];
+      if (tab === 'playlists') {
+        try { const d = await inv(`/api/v1/channels/${encodeURIComponent(id)}/playlists`);
+          playlists = dedupe((d.playlists || []).map((p) => ({ type: 'playlist', id: p.playlistId,
+            title: p.title || '', channel: { id, name: c.author || '', handle: '' },
+            thumb: p.playlistThumbnail || '', duration: '', durationSec: 0, views: '', published: '',
+            badges: [], live: false, description: '',
+            count: p.videoCount ? p.videoCount + ' videos' : '', subs: '', videos: '' }))); } catch {}
+      }
+      return { channel: { id: c.authorId, title: c.author || '', handle: '',
+        avatar: lastThumb(c.authorThumbnails), banner: lastThumb(c.authorBanners),
+        subs: c.subCount ? Number(c.subCount).toLocaleString('en-IN') + ' subscribers' : '',
+        videos: c.totalViews ? '' : '', joined: '', country: c.authorVerified ? '' : '',
+        description: c.description || '' },
+        items: tab === 'playlists' ? playlists : items,
+        shorts: items.filter((v) => v.durationSec > 0 && v.durationSec <= 60),
+        shelves: [], token: '', subscribed: db.subscriptions.some((s) => s.id === id) };
+    },
+    async () => {
+      const c = await piped('/channel/' + encodeURIComponent(id),
+        { usable: (x) => !!x && (!!x.name || ((x.relatedStreams || []).length > 0)) });
+      const items = dedupe(((c && c.relatedStreams) || []).map(pVid).filter(Boolean));
+      let playlists = [];
+      if (tab === 'playlists' && c && c.name) {
+        // Piped has no channel-playlists endpoint: playlist search by channel
+        // name, kept only when the uploader is this channel.
+        try {
+          const d = await piped(`/search?q=${encodeURIComponent(c.name)}&filter=playlists`);
+          playlists = dedupe(((d && d.items) || [])
+            .filter((p) => pChannelId(p.uploaderUrl) === id)
+            .map((p) => ({ type: 'playlist', id: pId(p.url, 'list'), title: p.name || '',
+              channel: { id, name: c.name || '', handle: '' },
+              thumb: p.thumbnail || '', duration: '', durationSec: 0, views: '', published: '',
+              badges: [], live: false, description: '',
+              count: p.videos > 0 ? p.videos + ' videos' : '', subs: '', videos: '' })));
+        } catch {}
+      }
+      return { channel: { id: (c && c.id) || id, title: (c && c.name) || '', handle: '',
+        avatar: (c && c.avatarUrl) || '', banner: (c && c.bannerUrl) || '',
+        subs: c && c.subscriberCount > 0 ? Number(c.subscriberCount).toLocaleString('en-IN') + ' subscribers' : '',
+        videos: '', joined: '', country: '', description: (c && c.description) || '' },
+        items: tab === 'playlists' ? playlists : items,
+        shorts: items.filter((v) => v.durationSec > 0 && v.durationSec <= 60),
+        shelves: [], token: '', subscribed: db.subscriptions.some((s) => s.id === id) };
+    },
+    (r) => !!(r.channel.title || r.items.length)),
   continuation: async () => ({ items: [], token: '' }),
-  playlist: async (id) => {
-    const d = await inv('/api/v1/playlists/' + encodeURIComponent(id));
-    const items = dedupe((d.videos || []).map(vid).filter(Boolean));
-    return { playlist: { id: d.playlistId, title: d.title || '', description: d.description || '',
-      thumb: d.playlistThumbnail || '', author: d.author || '',
-      count: items.length + ' videos', channel: { id: d.authorId || '', name: d.author || '' } },
-      items, token: '' };
-  },
+  playlist: async (id) => backendCall('data',
+    async () => {
+      const d = await inv('/api/v1/playlists/' + encodeURIComponent(id));
+      const items = dedupe((d.videos || []).map(vid).filter(Boolean));
+      return { playlist: { id: d.playlistId, title: d.title || '', description: d.description || '',
+        thumb: d.playlistThumbnail || '', author: d.author || '',
+        count: items.length + ' videos', channel: { id: d.authorId || '', name: d.author || '' } },
+        items, token: '' };
+    },
+    async () => {
+      const d = await piped('/playlists/' + encodeURIComponent(id),
+        { usable: (x) => !!x && (((x.relatedStreams || []).length > 0) || !!x.name) });
+      const items = dedupe(((d && d.relatedStreams) || []).map(pVid).filter(Boolean));
+      return { playlist: { id, title: (d && d.name) || '', description: (d && d.description) || '',
+        thumb: (d && d.thumbnailUrl) || '', author: (d && d.uploader) || '',
+        count: (d && d.videos > 0 ? d.videos : items.length) + ' videos',
+        channel: { id: pChannelId(d && d.uploaderUrl), name: (d && d.uploader) || '' } },
+        items, token: '' };
+    },
+    (r) => r.items.length > 0 || !!r.playlist.title),
   shorts: async (q = '') => ({ items: q ? (await searchVideos(q + ' #shorts', 'relevance').catch(() => [])).filter((v) => v.durationSec > 0 && v.durationSec <= 60).map((v) => ({ ...v, type: 'short' })) : await shortsItems() }),
   subsFeed: async () => {
-    const out = [];
-    for (const s of db.subscriptions.slice(0, 8)) {
-      try { const d = await inv(`/api/v1/channels/${encodeURIComponent(s.id)}/videos`);
-        out.push(...(d.videos || []).slice(0, 6).map(vid).filter(Boolean)); } catch {}
-    }
-    return { items: dedupe(out) };
+    const lists = await mapBatch(db.subscriptions.slice(0, 8), 4,
+      (s) => channelVideos(s.id).then((l) => l.slice(0, 6)).catch(() => []));
+    return { items: dedupe(lists.flat()) };
   },
   setSettings: async (patch) => { Object.assign(db.settings, patch || {}); save(); return { settings: db.settings }; },
   addHistory: async (entry) => {
