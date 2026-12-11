@@ -19,8 +19,8 @@
  *    progressive MP4 (itag 18, 360p) — lower quality, but it always plays.
  */
 
-import { mediaUrl } from './api.js?v=10';
-import { fmtDuration, esc } from './ui.js?v=10';
+import { mediaUrl } from './api.js?v=11';
+import { fmtDuration, esc } from './ui.js?v=11';
 
 const CHUNK = 1.6 * 1024 * 1024;
 const AHEAD_SECONDS = 36;
