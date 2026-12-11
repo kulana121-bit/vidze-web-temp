@@ -61,13 +61,13 @@ const KEY = 'vidze-web-v1';
 const DEFAULTS = { settings: { theme: 'light', quality: 'auto', region: 'IN', language: 'en',
   autoplay: true, dataSaver: false, ambient: true, reduceMotion: false, shortsAutoplay: true,
   speed: 1, loop: false, theater: false, audioOnly: false, sponsorSkip: true },
-  history: [], subscriptions: [], playlists: [], saved: [], likes: [], notifications: [], dislikes: [], bell: {}, queue: [] };
+  history: [], subscriptions: [], playlists: [], saved: [], likes: [], notifications: [], dislikes: [], bell: {}, queue: [], hidden: [], searchHistory: [], seenShorts: [] };
 let db;
 try { db = { ...structuredClone(DEFAULTS), ...JSON.parse(localStorage.getItem(KEY) || '{}') }; }
 catch { db = structuredClone(DEFAULTS); }
 db.settings = { ...DEFAULTS.settings, ...(db.settings || {}) };
 if (!db.bell || typeof db.bell !== 'object') db.bell = {};
-for (const k of ['history', 'subscriptions', 'playlists', 'saved', 'likes', 'notifications', 'dislikes', 'queue'])
+for (const k of ['history', 'subscriptions', 'playlists', 'saved', 'likes', 'notifications', 'dislikes', 'queue', 'hidden', 'searchHistory', 'seenShorts'])
   if (!Array.isArray(db[k])) db[k] = [];
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch {} };
 const toggleIn = (list, item) => {
@@ -111,13 +111,65 @@ function interleave(buckets) { // round-robin so categories mix like YT home
 }
 const keywords = (title) => normTitle(title).split(' ')
   .filter((w) => w.length > 3 && !/official|video|song|full|feat|with|from|this|that|2024|2025|2026/.test(w)).slice(0, 4).join(' ');
+// ---- YT-style affinity logic -------------------------------------------------
+// Watch-time weighted: finished > mostly-watched > clicked; recency decay;
+// likes/saves/subs boost channel+topic; dislikes/hidden push down.
+const decay = (at) => Math.exp(-Math.max(0, Date.now() - (at || Date.now())) / (14 * 864e5));
+const chKey = (c) => (typeof c === 'string' ? c : c?.id || c?.name || '').toLowerCase();
+function affinity() {
+  const ch = new Map(), topic = new Map();
+  const add = (map, k, w) => { if (k) map.set(k, (map.get(k) || 0) + w); };
+  const addTitle = (title, w) => keywords(title).split(' ').forEach((t) => add(topic, t, w));
+  for (const h of db.history || []) {
+    const frac = h.durationSec ? (h.position || 0) / h.durationSec : 0;
+    const w = (frac >= 0.9 ? 3 : frac >= 0.5 ? 2 : frac > 0.1 ? 1 : 0.5) * decay(h.at);
+    add(ch, chKey(h.channelId || h.channel), w); add(ch, chKey(h.channel), w * 0.8);
+    addTitle(h.title, w * 0.6);
+  }
+  for (const l of db.likes || []) { add(ch, chKey(l.channelId || l.channel), 2.5); add(ch, chKey(l.channel), 2); addTitle(l.title, 1.5); }
+  for (const l of db.saved || []) { add(ch, chKey(l.channelId || l.channel), 1.5); addTitle(l.title, 0.8); }
+  for (const sub of db.subscriptions || []) { add(ch, chKey(sub.id), 3); add(ch, chKey(sub.name), 2.4); }
+  for (const d of db.dislikes || []) { add(ch, chKey(d.channelId || d.channel), -3); addTitle(d.title, -1.5); }
+  for (const h of db.hidden || []) { add(ch, chKey(h.channelId || h.channel), -2); addTitle(h.title, -1); }
+  for (const q of db.searchHistory || []) addTitle(q.q, 1.2 * decay(q.at));
+  return { ch, topic };
+}
+function scoreVideo(v, aff) {
+  let score = Math.log10((v.viewsNum || 0) + 10) + (OFFICIAL.test(v.channel?.name || '') ? 1.2 : 0);
+  score += (aff.ch.get(chKey(v.channel?.id)) || 0) + (aff.ch.get(chKey(v.channel?.name)) || 0) * 0.8;
+  for (const t of keywords(v.title).split(' ')) score += (aff.topic.get(t) || 0) * 0.35;
+  const ageDays = v.publishedTs ? (Date.now() / 1000 - v.publishedTs) / 86400 : 999;
+  if (ageDays < 2) score += 1; else if (ageDays < 7) score += 0.5; else if (ageDays > 365) score -= 0.3;
+  return score;
+}
+const hiddenIds = () => new Set((db.hidden || []).map((h) => h.id));
+const finishedIds = () => new Set((db.history || []).filter((h) => h.durationSec && h.position >= h.durationSec * 0.9).map((h) => h.id));
+function rankVideos(list, aff) {
+  const hid = hiddenIds(), fin = finishedIds();
+  return (list || []).filter((v) => v && !hid.has(v.id) && !fin.has(v.id))
+    .map((v) => ({ ...v, _score: scoreVideo(v, aff) })).sort((a, b) => b._score - a._score);
+}
+function diversify(list) { // never 3 from same channel in a row
+  const out = [], pool = [...list];
+  while (pool.length) {
+    let i = pool.findIndex((v) => {
+      const last2 = out.slice(-2);
+      return !(last2.length === 2 && last2.every((x) => chKey(x.channel?.id || x.channel?.name) === chKey(v.channel?.id || v.channel?.name) && chKey(v.channel?.name)));
+    });
+    if (i < 0) i = 0;
+    out.push(pool.splice(i, 1)[0]);
+  }
+  return out;
+}
 async function shortsItems() {
   const queries = ['hindi shorts #shorts', 'funny shorts #shorts', 'dance shorts #shorts', 'music shorts #shorts', 'comedy shorts #shorts', 'viral shorts #shorts'];
   const lists = await Promise.all(queries.map((x) => searchVideos(x, 'relevance').catch(() => [])));
-  return dedupe(lists.flat()).filter((v) => v.durationSec > 0 && v.durationSec <= 60 && !v.live
+  const seen = new Set(db.seenShorts || []), aff = affinity();
+  return rankVideos(dedupe(lists.flat()).filter((v) => v.durationSec > 0 && v.durationSec <= 60 && !v.live
     && !/trailer|teaser|promo|movie|film|episode|full song|lyrical|dialogue|scene|live/i.test(v.title)
-    && (/#shorts/i.test(v.title) || v.durationSec <= 45)).slice(0, 20)
-    .map((v) => ({ ...v, type: 'short' }));
+    && (/#shorts/i.test(v.title) || v.durationSec <= 45)), aff)
+    .sort((a, b) => ((seen.has(a.id) ? 1 : 0) - (seen.has(b.id) ? 1 : 0)) || b._score - a._score)
+    .slice(0, 20).map((v) => ({ ...v, type: 'short' }));
 }
 const CATEGORY_QUERIES = {
   trending: 'trending india today', music: 'new hindi song official video',
@@ -147,10 +199,14 @@ async function buildHome() {
   const hist = db.history || [], subs = db.subscriptions || [], likes = db.likes || [];
   const watchedIds = new Set(hist.map((h) => h.id));
   // personal queries from recent channels + title keywords + likes
+  const aff = affinity();
   const pq = [];
-  for (const h of hist.slice(0, 6)) { if (h.channel) pq.push(h.channel); const k = keywords(h.title); if (k) pq.push(k); }
-  for (const l of likes.slice(0, 4)) { const k = keywords(l.title); if (k) pq.push(k); if (l.channel) pq.push(typeof l.channel === 'string' ? l.channel : l.channel.name); }
-  const personalQueries = [...new Set(pq.filter(Boolean))].slice(0, 6);
+  // strongest channels/topics first (watch-time weighted), then search history
+  for (const [name] of [...aff.ch.entries()].filter(([, w]) => w > 1).sort((a, b) => b[1] - a[1]).slice(0, 3)) pq.push(name);
+  for (const [t] of [...aff.topic.entries()].filter(([, w]) => w > 1).sort((a, b) => b[1] - a[1]).slice(0, 3)) pq.push(t);
+  for (const q of (db.searchHistory || []).slice(0, 3)) pq.push(q.q);
+  for (const h of hist.slice(0, 4)) { if (h.channel) pq.push(h.channel); const k = keywords(h.title); if (k) pq.push(k); }
+  const personalQueries = [...new Set(pq.filter(Boolean))].slice(0, 7);
   const cats = Object.entries(CATEGORY_QUERIES);
   const [personalLists, subLists, catLists, shorts] = await Promise.all([
     Promise.all(personalQueries.map((q) => searchVideos(q, 'relevance').catch(() => []))),
@@ -161,18 +217,18 @@ async function buildHome() {
     Promise.all(cats.map(([c, q]) => searchVideos(q, 'view_count').then((l) => cleanFeed(l, c, c === 'podcasts' || c === 'learning' ? { max: 3600 } : {})).catch(() => []))),
     shortsItems().catch(() => []),
   ]);
-  const personal = cleanFeed(personalLists.flat(), 'foryou').filter((v) => !watchedIds.has(v.id));
-  const subItems = cleanFeed(subLists.flat(), 'subs').filter((v) => !watchedIds.has(v.id));
-  // For you: personal + subs interleaved, view-sorted within bucket, seeded shuffle of top slice
-  const forYou = interleave([seededShuffle(personal.slice(0, 24), 'fy'), subItems.slice(0, 12)])
-    .filter((v, i, a) => a.findIndex((x) => x.id === v.id) === i);
-  const catBuckets = catLists.map((l) => seededShuffle(l.slice(0, 14), l[0]?._cat || 'c'));
-  const mixed = interleave(catBuckets);
+  const personal = rankVideos(cleanFeed(personalLists.flat(), 'foryou'), aff);
+  const subItems = rankVideos(cleanFeed(subLists.flat(), 'subs'), aff);
+  const forYou = diversify(interleave([personal.slice(0, 24), subItems.slice(0, 12)])
+    .filter((v, i, a) => a.findIndex((x) => x.id === v.id) === i));
+  const catBuckets = catLists.map((l) => rankVideos(l, aff).slice(0, 14));
+  const mixed = diversify(interleave(catBuckets));
   // final feed: for-you first (heavier), then mixed categories, dedupe id+title
   const feedAll = interleave([forYou, mixed, mixed.slice(10)]);
   const seen = new Set(); const feed = [];
   for (const v of feedAll) { const k = normTitle(v.title);
     if (seen.has(v.id) || seen.has(k)) continue; seen.add(v.id); seen.add(k); feed.push(v); }
+  const feedDiv = diversify(feed); feed.length = 0; feed.push(...feedDiv);
   const continueWatching = hist.filter((h) => h.position > 5 && (!h.durationSec || h.position < h.durationSec * 0.95))
     .slice(0, 12).map((h) => ({ type: 'video', id: h.id, title: h.title,
       channel: { id: h.channelId || '', name: h.channel || '', handle: '' },
@@ -215,6 +271,10 @@ export const api = {
   ])),
   trending: async () => ({ shelves: [await shelfOf('Trending', 'trending india')] }),
   search: async (q, filter = 'all') => {
+    if (q && filter === 'all') {
+      db.searchHistory = [{ q, at: Date.now() }, ...(db.searchHistory || []).filter((x) => x.q.toLowerCase() !== q.toLowerCase())].slice(0, 30);
+      save();
+    }
     const sort = filter === 'views' ? 'view_count' : filter === 'newest' ? 'upload_date' : 'relevance';
     if (filter === 'channels') {
       const d = await inv(`/api/v1/search?q=${encodeURIComponent(q)}&type=channel&region=IN`);
@@ -237,16 +297,24 @@ export const api = {
     }
     let items = await searchVideos(filter === 'live' ? q + ' live' : q, sort);
     if (filter === 'live') items = items.filter((v) => v.live);
+    if (filter === 'all' || filter === 'videos') {
+      // YT-like rank: relevance position + views + recency + your affinity
+      const aff = affinity(), hid = hiddenIds();
+      items = items.filter((v) => !hid.has(v.id)).map((v, i) => ({ ...v,
+        _rank: (items.length - i) * 0.35 + scoreVideo(v, aff) })).sort((a, b) => b._rank - a._rank);
+    }
     if (filter === 'views') items = [...items].sort((a, b) => (b.viewsNum || 0) - (a.viewsNum || 0));
     if (filter === 'newest') items = [...items].sort((a, b) => (b.publishedTs || 0) - (a.publishedTs || 0));
     return { query: q, filter, items, token: '',
       shorts: items.filter((v) => v.durationSec > 0 && v.durationSec <= 60).slice(0, 10) };
   },
   suggest: async (q) => {
+    const own = (db.searchHistory || []).map((x) => x.q)
+      .filter((x) => x.toLowerCase().includes(q.toLowerCase()) && x.toLowerCase() !== q.toLowerCase());
     try {
       const d = await inv(`/api/v1/search/suggestions?q=${encodeURIComponent(q)}`);
-      return { suggestions: d.suggestions || [] };
-    } catch { return { suggestions: [] }; }
+      return { suggestions: [...new Set([...own, ...(d.suggestions || [])])].slice(0, 8) };
+    } catch { return { suggestions: own.slice(0, 8) }; }
   },
   watch: async (id) => {
     const d = await inv('/api/v1/videos/' + encodeURIComponent(id));
@@ -261,7 +329,14 @@ export const api = {
     const cap = (conn.saveData || /2g|3g/.test(conn.effectiveType || '') || Math.min(screen.width, screen.height) < 500) ? 480 : 720;
     const pick = byHeight.filter((f) => f.height <= cap).pop() || byHeight[0];
     let related = dedupe((d.recommendedVideos || []).map(vid).filter(Boolean));
-    if (!related.length) { try { related = (await searchVideos(d.title || '')).filter((v) => v.id !== id); } catch {} }
+    const [sameCh, topic] = await Promise.all([
+      d.authorId ? inv(`/api/v1/channels/${encodeURIComponent(d.authorId)}/videos`)
+        .then((x) => (x.videos || []).map(vid).filter(Boolean)).catch(() => []) : Promise.resolve([]),
+      searchVideos(keywords(d.title || '') || d.title || '').catch(() => []),
+    ]);
+    const aff = affinity();
+    related = diversify(rankVideos(dedupe([...related, ...sameCh.slice(0, 8), ...topic.slice(0, 8)])
+      .filter((v) => v.id !== id && !SPAM.test(v.title)), aff)).slice(0, 24);
     return {
       video: { id: d.videoId, title: d.title || '', description: d.description || stripHtml(d.descriptionHtml),
         lengthSeconds: d.lengthSeconds || 0, views: d.viewCount || 0, author: d.author || '',
@@ -340,7 +415,16 @@ export const api = {
       durationSec: entry.durationSec || 0, position: Math.max(0, Math.round(entry.position || 0)), at: Date.now() };
     db.history = [rec, ...db.history.filter((h) => h.id !== rec.id)].slice(0, 500); save(); return rec;
   },
-  clearHistory: async () => { db.history = []; save(); return { ok: true }; },
+  clearHistory: async () => { // resets personalization like YT clear watch history
+    db.history = []; db.searchHistory = []; db.seenShorts = []; save(); return { ok: true };
+  },
+  hideVideo: async (item) => {
+    if (!db.hidden.some((h) => h.id === item.id)) db.hidden.unshift(item);
+    db.hidden = db.hidden.slice(0, 200); save(); return { hidden: true };
+  },
+  markShortSeen: async (id) => {
+    db.seenShorts = [id, ...(db.seenShorts || []).filter((x) => x !== id)].slice(0, 300); save(); return { ok: true };
+  },
   removeHistory: async (id) => { db.history = db.history.filter((h) => h.id !== id); save(); return { ok: true }; },
   toggleSubscription: async (channel) => ({ subscribed: toggleIn(db.subscriptions, channel) }),
   toggleSaved: async (video) => ({ saved: toggleIn(db.saved, video) }),
