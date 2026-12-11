@@ -1,0 +1,18 @@
+{
+  "name": "vidze-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "VidZe — the soft tactile video streaming UI, as a web app on real YouTube data via the UpZe InnerTube layer.",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "test:api": "bash test-api.sh",
+    "test:media": "bash test-media.sh"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {},
+  "license": "GPL-3.0-or-later"
+}
