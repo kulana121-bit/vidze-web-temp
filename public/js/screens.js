@@ -317,7 +317,7 @@ export async function watch(root, params, ctx) {
         <label class="switch"><input type="checkbox" data-autoplay ${settings.autoplay ? 'checked' : ''} /> Autoplay</label>
       </div>
       <div id="queue-panel">${queue.length ? queuePanelHtml(queue) : ''}</div>
-      <div id="related">${data.related.slice(0, 20).map((r) => rowItem(r, { trailing: `<button class="icon-btn queue-add" data-queue-add="${esc(r.id)}" aria-label="Add to queue" title="Add to queue">${icon('queue')}</button>` })).join('')}</div>
+      <div id="related">${data.related.slice(0, 20).map((r) => rowItem(r, { trailing: `<span style="display:flex;flex:none"><button class="icon-btn queue-add" data-queue-add="${esc(r.id)}" aria-label="Add to queue" title="Add to queue">${icon('queue')}</button><button class="icon-btn queue-add" data-hide="${esc(r.id)}" data-hide-title="${esc(r.title)}" data-hide-channel="${esc(r.channel?.name || '')}" aria-label="Not interested" title="Not interested">${icon('close')}</button></span>` })).join('')}</div>
     </aside>
   </div>`;
 
@@ -758,6 +758,7 @@ export async function shorts(root, params, ctx) {
 
   const play = async (i) => {
     if (i === current) return;
+    if (list[i]) api.markShortSeen(list[i].id).catch(() => {});
     if (current >= 0) stop(current);
     current = i;
     const sec = shell.querySelector(`.short[data-i="${i}"]`);
