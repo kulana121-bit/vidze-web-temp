@@ -2221,3 +2221,25 @@ h4 {
 .card-hide svg { width: 15px; height: 15px; }
 .card:hover .card-hide, .card-hide:focus-visible { opacity: 1; }
 @media (hover: none) { .card-hide { opacity: .85; } }
+
+/* ---- retest fixes v9: rail hide, mini safe positioning ---- */
+@media (min-width: 900px) {
+  .rail { transition: width 260ms var(--ease), padding 260ms var(--ease), opacity 260ms var(--ease); overflow: hidden; }
+  body.route-watch:not(.nav-reveal) .rail {
+    width: 0; padding-left: 0; padding-right: 0; opacity: 0;
+    pointer-events: none; border-right: 0;
+  }
+}
+.mini { max-height: calc(100dvh - 24px); box-sizing: border-box; }
+.mini.playing-mini {
+  bottom: calc(16px + var(--safe-bottom));
+  max-width: calc(100vw - 24px);
+}
+@media (max-width: 899px) {
+  .mini.playing-mini {
+    left: 10px; right: 10px; width: auto;
+    bottom: calc(var(--nav-h) + 34px + var(--safe-bottom));
+  }
+  body.route-watch .mini.playing-mini { bottom: calc(12px + var(--safe-bottom)); }
+  .mini.playing-mini .mini-meta { min-height: 56px; }
+}
