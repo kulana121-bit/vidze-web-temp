@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js?v=3';
-import { VidZePlayer } from './player.js?v=3';
+import { api, mediaUrl } from './api.js?v=4';
+import { VidZePlayer } from './player.js?v=4';
 import {
   icon,
   esc,
@@ -25,7 +25,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js?v=3';
+} from './ui.js?v=4';
 
 const chips = (items, active) =>
   `<div class="chips">${items
@@ -717,10 +717,41 @@ export async function shorts(root, params, ctx) {
     shell.querySelector(`.short[data-i="${next}"]`)?.scrollIntoView({ behavior: 'smooth' });
   };
   document.addEventListener('keydown', onKey);
+  // Wheel: one short per gesture (shell snap-scroll alone is unreliable with
+  // overlay/holder layers eating the gesture on some browsers).
+  let wheelLock = 0;
+  const goTo = (i) => {
+    const next = Math.min(list.length - 1, Math.max(0, i));
+    shell.querySelector(`.short[data-i="${next}"]`)?.scrollIntoView({ behavior: 'smooth' });
+  };
+  const onWheel = (e) => {
+    if (Math.abs(e.deltaY) < 24) return;
+    e.preventDefault();
+    const now = Date.now();
+    if (now - wheelLock < 650) return;
+    wheelLock = now;
+    goTo(current + (e.deltaY > 0 ? 1 : -1));
+  };
+  shell.addEventListener('wheel', onWheel, { passive: false });
+  // Touch swipe fallback: native snap-scroll normally handles it; only step
+  // manually if the shell did not move during the gesture.
+  let touchY = null, touchScroll = 0;
+  const onTouchStart = (e) => { touchY = e.touches[0].clientY; touchScroll = shell.scrollTop; };
+  const onTouchEnd = (e) => {
+    if (touchY === null) return;
+    const dy = touchY - e.changedTouches[0].clientY;
+    touchY = null;
+    if (Math.abs(dy) > 60 && Math.abs(shell.scrollTop - touchScroll) < 8) goTo(current + (dy > 0 ? 1 : -1));
+  };
+  shell.addEventListener('touchstart', onTouchStart, { passive: true });
+  shell.addEventListener('touchend', onTouchEnd, { passive: true });
   setTimeout(() => play(0), 60);
 
   return () => {
     document.removeEventListener('keydown', onKey);
+    shell.removeEventListener('wheel', onWheel);
+    shell.removeEventListener('touchstart', onTouchStart);
+    shell.removeEventListener('touchend', onTouchEnd);
     io.disconnect();
     for (const [, p] of players) p.destroy();
     players.clear();
