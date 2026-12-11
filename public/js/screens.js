@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js?v=9';
-import { VidZePlayer } from './player.js?v=9';
+import { api, mediaUrl } from './api.js?v=10';
+import { VidZePlayer } from './player.js?v=10';
 import {
   icon,
   esc,
@@ -26,7 +26,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js?v=9';
+} from './ui.js?v=10';
 
 const chips = (items, active) =>
   `<div class="chips">${items
@@ -380,10 +380,12 @@ export async function watch(root, params, ctx) {
   if (mini) {
     player = mini.player;
     Object.assign(player.opts, playerOpts);
-    root.querySelector('#stage').replaceWith(player.stage);
+    root.querySelector('#stage').replaceWith(player.stage); // move, not recreate
+    const miniEl = document.getElementById('mini');
+    if (miniEl) miniEl.innerHTML = ''; // stage already moved out — safe to clear
     player.data = v;
     player._paintPlayState();
-    if (mini.wasPlaying && player.paused) player.play(); // resume same position
+    player.resumeAfterMove(mini.wasPlaying); // rAF + canplay + retry, same position
   } else {
     player = new VidZePlayer(root.querySelector('#stage'), playerOpts);
     await player.load(v, { startAt, quality: settings.quality || 'auto' });
