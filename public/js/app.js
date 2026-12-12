@@ -1,8 +1,8 @@
 /* VidZe web — shell, router and app state. */
 
-import { api } from './api.js?v=14';
-import { icon, esc, initials, toast } from './ui.js?v=14';
-import { screens } from './screens.js?v=14';
+import { api } from './api.js?v=15';
+import { icon, esc, initials, toast } from './ui.js?v=15';
+import { screens } from './screens.js?v=15';
 
 const ROUTES = [
   { re: /^\/?$/, name: 'home' },
@@ -440,8 +440,8 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   navigator.serviceWorker.register('sw.js').then((r) => r.update()).catch(() => {});
   let swReloaded = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (swReloaded || sessionStorage.getItem('vidze-sw-v12')) return;
-    swReloaded = true; sessionStorage.setItem('vidze-sw-v12', '1'); location.reload();
+    if (swReloaded || sessionStorage.getItem('vidze-sw-v15')) return;
+    swReloaded = true; sessionStorage.setItem('vidze-sw-v15', '1'); location.reload();
   });
 }
 
