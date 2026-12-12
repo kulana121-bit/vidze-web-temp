@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js?v=14';
-import { VidZePlayer } from './player.js?v=14';
+import { api, mediaUrl } from './api.js?v=15';
+import { VidZePlayer } from './player.js?v=15';
 import {
   icon,
   esc,
@@ -26,7 +26,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js?v=14';
+} from './ui.js?v=15';
 
 const chips = (items, active) =>
   `<div class="chips">${items
@@ -74,6 +74,7 @@ export async function home(root, params, ctx) {
   function dedupeFeed(list) { const seen = new Set();
     return list.filter((v) => v && v.id && !seen.has(v.id) && seen.add(v.id)); }
   const paint = (items, note = '') => {
+    if (location.hash && location.hash !== '#/' && !location.hash.startsWith('#/?')) return;
     const first = items.slice(0, 12), rest = items.slice(12);
     const mid = shelves.filter((sh) => sh.title === 'Continue watching' || sh.title === 'Shorts' || sh.title === 'New from your subscriptions');
     const shelfHtml = (sh) => sh.shorts
@@ -251,7 +252,7 @@ export async function watch(root, params, ctx) {
   const settings = ctx.state.settings || {};
   // Returning from mini-player: reuse cached watch data, no skeleton/refetch.
   const miniCached = ctx._mini && ctx._mini.meta.id === id ? ctx._mini.meta.data : null;
-  if (!miniCached) root.innerHTML = `<div class="page"><div class="skeleton" style="aspect-ratio:16/9;border-radius:var(--r-xl)"></div><div class="skeleton sk-line" style="width:60%;height:20px;margin-top:16px"></div><div class="skeleton sk-line" style="width:36%"></div></div>`;
+  if (!miniCached) root.innerHTML = `<div class="page"><div class="skeleton" style="aspect-ratio:16/9;border-radius:var(--r-xl);overflow:hidden;position:relative"><img src="https://i.ytimg.com/vi/${esc(id)}/hqdefault.jpg" alt="" style="width:100%;height:100%;object-fit:cover;display:block" onerror="this.remove()"><span style="position:absolute;inset:auto 12px 12px auto;background:rgba(0,0,0,.65);color:#fff;padding:4px 10px;border-radius:999px;font-size:12px">Loading video…</span></div><div class="skeleton sk-line" style="width:60%;height:20px;margin-top:16px"></div><div class="skeleton sk-line" style="width:36%"></div></div>`;
 
   let data = miniCached;
   try {
@@ -260,7 +261,7 @@ export async function watch(root, params, ctx) {
     root.innerHTML = `<div class="page">${errorBox(e.message, `/watch/${id}`)}</div>`;
     return;
   }
-  if (ctx.cancelled) return;
+  if (ctx.cancelled || !location.hash.startsWith('#/watch/' + id)) return;
 
   const v = data.video;
   const chName = v.author || '';
