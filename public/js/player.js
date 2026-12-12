@@ -19,8 +19,8 @@
  *    progressive MP4 (itag 18, 360p) — lower quality, but it always plays.
  */
 
-import { mediaUrl } from './api.js?v=13';
-import { fmtDuration, esc } from './ui.js?v=13';
+import { mediaUrl } from './api.js?v=14';
+import { fmtDuration, esc } from './ui.js?v=14';
 
 const CHUNK = 1.6 * 1024 * 1024;
 const AHEAD_SECONDS = 36;
@@ -359,6 +359,13 @@ export class VidZePlayer {
       } catch {}
     }
 
+    // Live streams: adaptive URLs are live segments, not files — playing
+    // them progressive gives a black picture. HLS manifest (CORS-open via
+    // the source) is the real live path. Also when only HLS exists.
+    if (data.hls && (data.live || !(data.progressive || []).length)) {
+      this._useHls();
+      return;
+    }
     if (!this.formats || !this.formats.video || !this._mseSupported()) {
       this._useProgressive(startAt);
       return;
@@ -381,6 +388,10 @@ export class VidZePlayer {
   play() {
     if (this.audioOnly && this._companion) { this._companion.play().catch(() => {}); this._paintPlayState(); return; }
     if (!this.video.src || this.video.error) { // direct-reload / errored stream
+      if (this.data && this.data.hls && (this.data.live || !(this.data.progressive || []).length)) {
+        this._useHls();
+        return;
+      }
       const at = this._pendingStart || this.currentTime || 0;
       this.fallback = false;
       this._useProgressive(at);
@@ -530,7 +541,14 @@ export class VidZePlayer {
   }
   setSkipSegments(list) { this._skipSegments = list || []; this._skipped = new Set(); }
   setAudioOnly(on) {
-    if (!this._companion) { if (on) this._toast('Audio-only needs the companion stream.'); return; }
+    if (!this._companion) {
+      // No companion (live/HLS/muxed): clear any stuck persisted setting
+      // instead of leaving audio-only on with a black picture.
+      this.audioOnly = false;
+      if (this.opts.onAudioOnly) this.opts.onAudioOnly(false);
+      if (on) this._toast('Audio-only is not available for this stream.');
+      return;
+    }
     this.audioOnly = !!on;
     const a = this._companion;
     if (on) {
@@ -655,6 +673,7 @@ export class VidZePlayer {
     clearTimeout(this._sleepTimer);
     if (this._docAbort) this._docAbort.abort();
     this._abortPump();
+    if (this._hls) { try { this._hls.destroy(); } catch {} this._hls = null; }
     if (this._companion) { try { this._companion.pause(); this._companion.remove(); } catch {} this._companion = null; }
     try {
       this.video.pause();
@@ -916,6 +935,50 @@ export class VidZePlayer {
         console.warn('[player] pump error:', e.message);
         this._useProgressive(this.video.currentTime);
       }
+    }
+  }
+
+  // Live playback via HLS. Safari plays it natively; Chrome needs hls.js,
+  // loaded on demand from CDN (live needs network anyway) so the shell
+  // stays light. HLS is muxed picture+sound — no companion audio element.
+  async _useHls() {
+    if (this.destroyed) return;
+    this.fallback = true;
+    this._abortPump();
+    const url = this.data.hls;
+    this.video.muted = false;
+    if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
+      this.video.src = url;
+      this.video.load();
+      this.video.play().catch(() => { this.center.style.display = 'grid'; });
+      return;
+    }
+    try {
+      const mod = await import('https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.mjs');
+      const Hls = mod.default;
+      if (this.destroyed) return;
+      if (!Hls || !Hls.isSupported()) throw new Error('hls unsupported');
+      if (this._hls) { try { this._hls.destroy(); } catch {} }
+      const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
+      this._hls = hls;
+      hls.loadSource(url);
+      hls.attachMedia(this.video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        this.video.play().catch(() => { this.center.style.display = 'grid'; });
+      });
+      hls.on(Hls.Events.ERROR, (_e, d) => {
+        if (!d || !d.fatal) return;
+        if (d.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+        else if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        else {
+          this._toast('Live stream could not play here — tap play to retry.');
+          this.center.style.display = 'grid';
+        }
+      });
+    } catch {
+      // No HLS path: honest status instead of a silent black picture.
+      this.status.style.display = 'grid';
+      this.status.innerHTML = `<div style="color:#fff;text-align:center;padding:20px;font-size:13px">This live stream can’t be played in this browser.<br>Try again in a moment.</div>`;
     }
   }
 
