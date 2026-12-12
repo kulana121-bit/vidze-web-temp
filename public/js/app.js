@@ -1,8 +1,8 @@
 /* VidZe web — shell, router and app state. */
 
-import { api } from './api.js?v=11';
-import { icon, esc, initials, toast } from './ui.js?v=11';
-import { screens } from './screens.js?v=11';
+import { api } from './api.js?v=12';
+import { icon, esc, initials, toast } from './ui.js?v=12';
+import { screens } from './screens.js?v=12';
 
 const ROUTES = [
   { re: /^\/?$/, name: 'home' },
@@ -433,6 +433,16 @@ async function boot() {
       if (!h.search) toast('YouTube search is not answering — some screens may be empty.');
     })
     .catch(() => {});
+}
+
+// ---- PWA: installable + offline shell -------------------------------------------
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localhost|127\.)/.test(location.hostname))) {
+  navigator.serviceWorker.register('sw.js').then((r) => r.update()).catch(() => {});
+  let swReloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swReloaded || sessionStorage.getItem('vidze-sw-v12')) return;
+    swReloaded = true; sessionStorage.setItem('vidze-sw-v12', '1'); location.reload();
+  });
 }
 
 boot();
