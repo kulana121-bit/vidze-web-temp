@@ -1,7 +1,7 @@
 /* VidZe web — screens. Each returns a cleanup function (players, timers). */
 
-import { api, mediaUrl } from './api.js?v=12';
-import { VidZePlayer } from './player.js?v=12';
+import { api, mediaUrl } from './api.js?v=13';
+import { VidZePlayer } from './player.js?v=13';
 import {
   icon,
   esc,
@@ -26,7 +26,7 @@ import {
   toast,
   sheet,
   prompt,
-} from './ui.js?v=12';
+} from './ui.js?v=13';
 
 const chips = (items, active) =>
   `<div class="chips">${items
