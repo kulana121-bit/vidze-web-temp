@@ -23,9 +23,15 @@ function cached(key, ttl, fn) {
 // Both backends rate-limit bursts: cap concurrent calls at 4 each, queue rest.
 function makeSlot(cap) {
   let active = 0; const queue = [];
-  return () => new Promise((res) => {
+  // prio>0 (watch/stream) jumps ahead of queued feed/search calls: coming
+  // from Home, the background feed refresh can saturate the queue with
+  // ~20 searches, and the watch page sat on a gray skeleton behind them.
+  return (prio = 0) => new Promise((res) => {
     const run = () => { active++; res(() => { active--; const n = queue.shift(); if (n) n(); }); };
-    if (active < cap) run(); else queue.push(run);
+    if (active < cap || (prio > 0 && active < cap + 2)) run(); // watch never waits for feed calls
+    else if (prio > 0) { const i = queue.findIndex((q) => !q._prio); queue.splice(i < 0 ? queue.length : i, 0, run); }
+    else queue.push(run);
+    run._prio = prio > 0;
   });
 }
 const invSlot = makeSlot(4), pipedSlot = makeSlot(4);
@@ -51,19 +57,19 @@ async function fetchJson(url, timeout, attempt = 0) {
 }
 // Single attempt with a short timeout — the Piped fallback is the retry now
 // (the old 3x retry with no timeout could hang the whole feed on a dead host).
-async function inv(path, timeout = 10000) {
-  const release = await invSlot();
+async function inv(path, timeout = 10000, prio = 0) {
+  const release = await invSlot(prio);
   try { return await fetchJson(INV + path, timeout); } finally { release(); }
 }
 // Try Piped instances in turn (last working one first, remembered ~5 min);
 // an unusable payload (e.g. empty relatedStreams) also moves to the next.
 let pipedPref = { base: '', until: 0 };
-async function piped(path, { timeout = 10000, usable = null } = {}) {
+async function piped(path, { timeout = 10000, usable = null, prio = 0 } = {}) {
   const bases = pipedPref.base && Date.now() < pipedPref.until
     ? [pipedPref.base, ...PIPED.filter((b) => b !== pipedPref.base)] : PIPED;
   let lastErr, unusable;
   for (const base of bases) {
-    const release = await pipedSlot();
+    const release = await pipedSlot(prio);
     try {
       const d = await fetchJson(base + path, timeout);
       if (!usable || usable(d)) { pipedPref = { base, until: Date.now() + 5 * 60e3 }; return d; }
@@ -422,7 +428,7 @@ const ladderOf = (fmts) => { // best bitrate per height, ascending, 144–1080
 };
 const pickHeight = (ladder) => (ladder.filter((f) => f.height <= qualityCap()).pop() || ladder[0] || {}).height || 0;
 async function invWatchCore(id) {
-  const d = await inv('/api/v1/videos/' + encodeURIComponent(id), 12000);
+  const d = await inv('/api/v1/videos/' + encodeURIComponent(id), 12000, 1);
   const adaptive = d.adaptiveFormats || [];
   const byHeight = ladderOf(adaptive.filter((f) => String(f.type).startsWith('video/mp4') && f.url && f.qualityLabel)
     .map((f) => ({ height: parseInt(f.qualityLabel) || 0, qualityLabel: f.qualityLabel, url: f.url,
@@ -445,7 +451,7 @@ async function invWatchCore(id) {
   };
 }
 async function pipedWatchCore(id) {
-  const d = await piped('/streams/' + encodeURIComponent(id), { timeout: 12000,
+  const d = await piped('/streams/' + encodeURIComponent(id), { timeout: 12000, prio: 1,
     usable: (x) => !!x && (((x.videoStreams || []).some((f) => f.url)) || !!x.hls) });
   const desc = stripHtml(d.description || '');
   const fmt = (f, fallbackHeight) => ({ height: Number(f.height) || parseInt(f.quality) || fallbackHeight,
@@ -479,9 +485,14 @@ async function pipedWatchCore(id) {
   };
 }
 async function assembleWatch(id, { video, relatedBase }) {
-  const [sameCh, topic] = await Promise.all([
-    video.channelId ? channelVideos(video.channelId).catch(() => []) : Promise.resolve([]),
-    searchVideos(keywords(video.title || '') || video.title || '').catch(() => []),
+  // Time-boxed: relatedBase alone is a fine Up-next; enrichment queued
+  // behind a home-feed refresh must never hold the player/title hostage.
+  const [sameCh, topic] = await Promise.race([
+    Promise.all([
+      video.channelId ? channelVideos(video.channelId).catch(() => []) : Promise.resolve([]),
+      searchVideos(keywords(video.title || '') || video.title || '').catch(() => []),
+    ]),
+    new Promise((res) => setTimeout(() => res([[], []]), 1200)),
   ]);
   const related = diversify(rankVideos(dedupe([...relatedBase, ...sameCh.slice(0, 8), ...topic.slice(0, 8)])
     .filter((v) => v.id !== id && !SPAM.test(v.title)), affinity())).slice(0, 24);
