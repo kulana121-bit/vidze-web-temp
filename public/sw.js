@@ -1,10 +1,10 @@
 // Caches the VidZe app shell so it installs as an app and opens instantly.
 // Video/API data is never cached here — only same-origin shell files.
-const CACHE = 'vidze-web-v12';
+const CACHE = 'vidze-web-v13';
 const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'favicon.svg',
   'icons/icon-192.png', 'icons/icon-512.png',
-  'css/app.css?v=12',
-  'js/app.js?v=12', 'js/api.js?v=12', 'js/ui.js?v=12', 'js/screens.js?v=12', 'js/player.js?v=12'];
+  'css/app.css?v=13',
+  'js/app.js?v=13', 'js/api.js?v=13', 'js/ui.js?v=13', 'js/screens.js?v=13', 'js/player.js?v=13'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', (e) => {
