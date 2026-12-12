@@ -194,6 +194,10 @@ let db;
 try { db = { ...structuredClone(DEFAULTS), ...JSON.parse(localStorage.getItem(KEY) || '{}') }; }
 catch { db = structuredClone(DEFAULTS); }
 db.settings = { ...DEFAULTS.settings, ...(db.settings || {}) };
+// Audio-only is a per-session choice, never persisted across opens — a
+// stuck-on setting made every video open black/blurred with no obvious way
+// back (seen live 2026-12-12). Reset on load; toggling still works in-session.
+db.settings.audioOnly = false;
 if (!db.bell || typeof db.bell !== 'object') db.bell = {};
 for (const k of ['history', 'subscriptions', 'playlists', 'saved', 'likes', 'notifications', 'dislikes', 'queue', 'hidden', 'searchHistory', 'seenShorts'])
   if (!Array.isArray(db[k])) db[k] = [];
@@ -626,10 +630,50 @@ export const api = {
     } catch { return { suggestions: own.slice(0, 8) }; }
   },
   watch: async (id) => {
-    const core = await backendCall('streams',
-      () => invWatchCore(id), () => pipedWatchCore(id),
-      (c) => c.video.progressive.length > 0 || !!c.video.hls);
-    return assembleWatch(id, core);
+    // Hedged race + retry rounds (2026-12-12: Invidious /videos intermittently
+    // 500s while Piped /streams bot-blocks some videos with 500 — sequential
+    // single-shot fallback surfaced "YouTube source answered 500" even though
+    // Invidious answered 200 moments later). Primary starts immediately,
+    // secondary hedges in after 4s or on primary failure; first usable wins.
+    // Both fail -> another round after backoff, up to 3 rounds.
+    const usable = (c) => c && c.video && (c.video.progressive.length > 0 || !!c.video.hls);
+    const pref = backendPref.streams;
+    const order = pref && pref.name === 'piped' && Date.now() < pref.until
+      ? [['piped', () => pipedWatchCore(id)], ['inv', () => invWatchCore(id)]]
+      : [['inv', () => invWatchCore(id)], ['piped', () => pipedWatchCore(id)]];
+    let lastErr, unusable;
+    for (let round = 0; round < 3; round++) {
+      if (round) await new Promise((res) => setTimeout(res, 1200 * round));
+      const winner = await new Promise((resolve) => {
+        let settled = false, started = 0, finished = 0, hedgeTimer = null;
+        const done = (val) => { if (!settled) { settled = true; clearTimeout(hedgeTimer); resolve(val); } };
+        const start = (i) => {
+          if (i >= order.length || settled) return;
+          started++;
+          const [name, fn] = order[i];
+          Promise.resolve().then(fn).then((val) => {
+            finished++;
+            if (usable(val)) {
+              backendPref.streams = { name, until: Date.now() + 5 * 60e3 };
+              done(val);
+            } else {
+              if (unusable === undefined) unusable = val;
+              if (started < order.length) { clearTimeout(hedgeTimer); start(started); }
+              else if (finished >= order.length) done(null);
+            }
+          }).catch((e) => {
+            finished++; lastErr = e;
+            if (started < order.length) { clearTimeout(hedgeTimer); start(started); }
+            else if (finished >= order.length) done(null);
+          });
+        };
+        start(0);
+        hedgeTimer = setTimeout(() => { if (!settled && started < order.length) start(started); }, 4000);
+      });
+      if (winner) return assembleWatch(id, winner);
+    }
+    if (unusable !== undefined) return assembleWatch(id, unusable);
+    throw new Error('YouTube source is busy right now (500) — tap Try again in a moment.');
   },
   comments: async (id, _token, sort = 'top') => {
     const comments = await backendCall('data',
