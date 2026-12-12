@@ -14,7 +14,10 @@ const cache = new Map();
 function cached(key, ttl, fn) {
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.val);
-  return fn().then((val) => { cache.set(key, { at: Date.now(), val }); return val; })
+  return fn().then((val) => { // never cache an empty feed/shelf result
+      const emptyFeed = val && Array.isArray(val.feed) && !val.feed.length && !(val.shelves || []).length;
+      if (!emptyFeed) cache.set(key, { at: Date.now(), val });
+      return val; })
     .catch((e) => { if (hit) return hit.val; throw e; }); // stale beats empty
 }
 // Both backends rate-limit bursts: cap concurrent calls at 4 each, queue rest.
@@ -26,12 +29,20 @@ function makeSlot(cap) {
   });
 }
 const invSlot = makeSlot(4), pipedSlot = makeSlot(4);
-async function fetchJson(url, timeout) {
+async function fetchJson(url, timeout, attempt = 0) {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), timeout);
   try {
     const r = await fetch(url, { signal: ac.signal });
-    if (!r.ok) throw new Error('YouTube source answered ' + r.status);
+    if (!r.ok) {
+      // Instances intermittently 500 under burst/rate-limit (seen live
+      // 2026-12-12) — one short-backoff retry before giving up to fallback.
+      if (r.status >= 500 && attempt < 1) {
+        await new Promise((res) => setTimeout(res, 700));
+        return fetchJson(url, timeout, attempt + 1);
+      }
+      throw new Error('YouTube source answered ' + r.status);
+    }
     return await r.json();
   } catch (e) {
     if (ac.signal.aborted) throw new Error('YouTube source timed out');
@@ -364,6 +375,18 @@ async function buildHome() {
     const l = await searchVideos('trending india today', 'view_count').catch(() => []);
     feed.push(...cleanFeed(l, 'trending').slice(0, 24));
   }
+  if (!feed.length) { // search dead on both backends — trending endpoints
+    try {
+      const d = await piped('/trending?region=IN', { usable: (x) => Array.isArray(x) && x.length > 0 });
+      feed.push(...cleanFeed(dedupe((Array.isArray(d) ? d : []).map(pVid).filter(Boolean)), 'trending').slice(0, 24));
+    } catch {}
+  }
+  if (!feed.length) {
+    try {
+      const d = await inv('/api/v1/trending?region=IN');
+      feed.push(...cleanFeed(dedupe((Array.isArray(d) ? d : []).map(vid).filter(Boolean)), 'trending').slice(0, 24));
+    } catch {}
+  }
   return { feed: feed.slice(0, 60), forYou: forYou.slice(0, 24), shelves: shelvesOut,
     continueWatching, shorts, personalized: !!(personalQueries.length || subs.length) };
 }
@@ -467,19 +490,45 @@ async function assembleWatch(id, { video, relatedBase }) {
     position: (db.history.find((h) => h.id === id) || {}).position || 0,
   };
 }
+// Last-good home/explore in localStorage: a dead source must show the
+// previous feed, never a bare "answered 500" error screen.
+const lastGood = {
+  get(k) { try { return JSON.parse(localStorage.getItem('vidze-last-' + k) || 'null'); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem('vidze-last-' + k, JSON.stringify(v)); } catch {} },
+};
+const hasItems = (d) => !!(d && ((d.feed || []).length || (d.shelves || []).some((s) => (s.items || []).length)));
+async function withStale(k, fn, empty) {
+  const stale0 = lastGood.get(k);
+  if (stale0 && hasItems(stale0)) {
+    // Instant paint from last good feed; refresh in background for next open.
+    fn().then((d) => { if (hasItems(d)) lastGood.set(k, d); }).catch(() => {});
+    return stale0;
+  }
+  try {
+    const d = await fn();
+    if (hasItems(d)) { lastGood.set(k, d); return d; }
+    return lastGood.get(k) || d; // empty result: stale beats blank
+  } catch (e) {
+    const stale = lastGood.get(k);
+    if (stale) return stale;
+    if (empty) return empty; // first run + source down: retry UI, not 500 box
+    throw e;
+  }
+}
 export const api = {
   health: async () => ({ ok: true, visitor: true, search: true, proxy: false, version: 1 }),
   state: async () => structuredClone({ settings: db.settings, history: db.history.slice(0, 200),
     subscriptions: db.subscriptions, playlists: db.playlists, saved: db.saved,
     likes: db.likes, dislikes: db.dislikes, bell: db.bell, queue: db.queue, notifications: db.notifications.slice(0, 50) }),
   categoryFeed,
-  home: () => cached('home:' + (db.history[0]?.id || '') + ':' + db.subscriptions.map((x) => x.id).join(',') + ':' + db.likes.length, 10 * 60e3, buildHome),
-  explore: () => cached('explore', 10 * 60e3, () => shelves([
+  home: () => withStale('home', () => cached('home:' + (db.history[0]?.id || '') + ':' + db.subscriptions.map((x) => x.id).join(',') + ':' + db.likes.length, 10 * 60e3, buildHome),
+    { feed: [], forYou: [], shelves: [], continueWatching: [], shorts: [], personalized: false }),
+  explore: () => withStale('explore', () => cached('explore', 10 * 60e3, () => shelves([
     ['Music', 'music video official'], ['Gaming', 'gaming'],
     ['Movies', 'movie trailer'], ['News', 'india news today'],
     ['Sports', 'cricket highlights'], ['Learning', 'lecture hindi'],
     ['Podcasts', 'podcast hindi'], ['Science', 'science explained'],
-  ])),
+  ])), { shelves: [] }),
   trending: async () => {
     const shelf = await shelfOf('Trending', 'trending india');
     if (!shelf.items.length) { // both search backends empty — Piped trending shelf
